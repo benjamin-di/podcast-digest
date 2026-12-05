@@ -490,8 +490,31 @@ def _html_to_text(body_html: str, *, include_links: bool = True) -> str:
     return "\n".join(out_lines).strip() + "\n"
 
 
+class NoopMailer:
+    """Archive-only mailer: completes episode delivery state without sending email."""
+
+    @property
+    def delivery_target(self) -> str:
+        return "none:archive"
+
+    def send(
+        self,
+        *,
+        to: str | list[str],
+        subject: str,
+        body_html: str,
+        reply_to: str | None = None,
+        attachments: list[MailAttachment] | None = None,
+        operation_id: str | None = None,
+        date_header: str | None = None,
+    ) -> None:
+        logger.info("mail.noop_archived subject=%r", subject)
+
+
 def build_mailer(settings: Settings) -> Mailer:
     """The configured mail backend. Raises ValueError when it is incomplete."""
+    if settings.mailer_backend == "none":
+        return NoopMailer()
     sender = settings.PODCAST_DIGEST_MAIL_FROM.strip()
     if not sender:
         raise ValueError("PODCAST_DIGEST_MAIL_FROM (the sender address) is required")

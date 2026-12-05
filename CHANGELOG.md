@@ -1,5 +1,123 @@
 # Changelog
 
+## [1.12.5] - 2026-12-06
+
+### Fixed
+
+- Replaced real subscription show names, episode titles, and YouTube channel/video IDs in `tests/test_mcp_follows_and_webui.py` and `tests/test_recent_episodes_and_noop_mailer.py` with synthetic fixtures.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with `v1.12.4`.
+
+## [1.12.4] - 2026-12-06
+
+### Fixed
+
+- Renamed a synthetic test recipient variable in `tests/test_recent_episodes_and_noop_mailer.py` to avoid a secret-keyword false positive during public mirror export.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with `v1.12.3`.
+
+## [1.12.3] - 2026-11-30
+
+### Fixed
+
+- Return `podcast-digest-mcp` build identity (`producer`) from `/api/episodes/envelope` so Signal Briefs `podcast-episodes` footers include producer version and source revision.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `1.12.2`; additive JSON response field only.
+
+## [1.12.2] - 2026-11-29
+
+### Fixed
+
+- Isolate one-shot feeds from recurring shows in `archive.resolve_feed_urls()` and `server._episode_followers` so same-named one-shots and recurring channels can no longer bleed URLs, timestamps, feed errors, or followers across each other.
+- Render completed one-shots on `Queue & One-shots` as episode cards hydrated from `state.db` (clickable real episode title linking to `/podcasts/episode?guid=...`, show/date/duration/`delivered <age>` metadata, and newest-delivered-first ordering) instead of raw `feeds.toml` names or URLs.
+- Fall back to the on-disk transcript in `get_episode_envelope` (`POST /api/episodes/envelope`) when `digest_deliveries.envelope` has pruned attachment bytes after `finalize_delivery`, preventing 0-byte attachments from being dropped by downstream consumers.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with `1.12.1`; no schema change.
+
+## [1.12.1] - 2026-11-29
+
+### Fixed
+
+- Retry idempotent RSS fetches once on `httpx.RemoteProtocolError` in `feeds.fetch_page()` so transient stale keep-alive disconnects (e.g. S3/Libsyn idle socket closes) recover transparently without flashing a feed error.
+- Stop double-counting failed/retired episodes under `Queued` in the Podcasts Connect `Queue & One-shots` tab by splitting non-retired `active_counts` from `failed_retired` in `archive.digest_status()`.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with `1.12.0`; no schema change.
+
+## [1.12.0] - 2026-11-29
+
+### Changed
+
+- Remove `N followers ·` and `min Xm` clutter from Web UI show cards, replace the permanent Briefs banner with compact nav links, and move admin `Remove` behind a `⋯` overflow menu with follower-count confirmation (preserving `require_fresh` native form POST).
+- Update `Queue & One-shots` to hide completed one-shots behind a collapsible `Completed one-shots` section, surface failure reasons on failed/retired episodes, split active stage counts from lifetime deliveries, and list recently delivered episodes.
+
+### Added
+
+- Add client-side show filter, sort (`Default`, `Latest episode`, `A–Z`, `Errors first`), and top `N feed error` filter chip on `Following` and `All library` in the Podcasts Connect Web UI.
+- Add in-place Follow/Unfollow toggling (preserving tab and scroll), Apple Search artwork + genre thumbnails, a `Clear` lookup button, show filter + recent-episodes browsing on `Search transcripts`, sanitized HTML summary rendering (`summary_html`) in `archive.get_episode()` and the Episode Reader, and a `Copy transcript` button.
+
+### Fixed
+
+- Fall back to `curl` on HTTP `502` (in addition to `403`/`429`) in `feeds.fetch_page()` so Cloudflare Worker–proxied feeds that surface origin TLS-fingerprint blocks as `502` recover cleanly.
+- Increase audio download and `curlfetch` redirect hop ceilings from `5` to `10` so multi-tracker podcast enclosures no longer fail with `too many redirects`.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with `1.11.0`; no schema change.
+
+## [1.11.0] - 2026-11-29
+
+### Added
+
+- Add optional `signin-window[oidc]` Podcasts Web UI (`PODCAST_WEB_ENABLED=true`) with Following, All library, Queue & One-shots, Search transcripts, unified URL/Apple-search Add bar, `Referrer-Policy: same-origin`, strict CSP, and step-up admin remove.
+- Add stable feed IDs, SQLite `FollowStore` (`follows.db` + atomic `active_feed_ids.json`), one-time initial person seeding, and 0-follower recurring feed auto-pause in `podcast-digest` engine (`PODCAST_DIGEST_ACTIVE_FEEDS_FILE`).
+- Add SQL-side `followed_by` filtering (before `LIMIT`), `exact_shows`, `POST /api/episodes/followers`, and `GET /api/follows/summary`.
+- Add MCP parity (`follow`, `unfollow`, `search_podcasts`, admin-only `library_remove` and `subscription_remove`) with authoritative `X-Fleet-Admin` / `X-Fleet-Person` / `X-Fleet-Groups` handling.
+
+### Upgrade
+
+- Action required: Optional `PODCAST_MCP_STATE_DIR` and `PODCAST_WEB_*` env vars enable per-user follows and the Web UI; single-user setups without them continue unchanged.
+- Rollback: Compatible with `1.10.0`; `state.db` and `feeds.toml` remain backward-compatible (`id` field is ignored by older versions).
+
+## [1.10.0] - 2026-11-27
+
+### Added
+
+- Expose bearer-authenticated read-only `POST /api/episodes/envelope` on `podcast-digest-mcp` returning each episode's rendered classic HTML email (`subject`, `body_html`, `summary_text`, and optional base64 transcript `attachments`), preferring the saved `digest_deliveries` envelope and falling back to `_wrap_email` + transcript file while stripping legacy `to` and `date_header` fields.
+- Add optional `delivered_only` (filtering strictly `status='emailed' AND emailed_at IS NOT NULL`) and `include_summary` flags to `POST /api/episodes/recent` for lightweight per-episode polling.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.9.0; no schema change.
+
+## [1.9.0] - 2026-11-27
+
+### Added
+
+- Support archive-only `PODCAST_DIGEST_MAILER=none` (`NoopMailer`) so `podcast-digest` can run transcription, summarization, FTS5 indexing, dedup, and audio cleanup without holding M365 Graph or SMTP mail credentials.
+- Expose bearer-authenticated read-only `POST /api/episodes/recent` on `podcast-digest-mcp` (date window, optional `shows` filter, optional keyword `query`) for downstream cross-episode synthesis in `signal-briefs`.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.8.1; no schema change.
+
 ## [1.8.1] - 2026-11-26
 
 ### Fixed

@@ -9,6 +9,7 @@ SQLite replays committed WAL frames cleanly without touching `/data`.
 from __future__ import annotations
 
 import atexit
+import base64
 import contextlib
 import hashlib
 import logging
@@ -24,8 +25,10 @@ from pathlib import Path
 from typing import Any
 
 from podcast_digest.db import MAX_ATTEMPTS, SUMMARIZE_TRANSPORT_HARD_CAP
+from podcast_digest.delivery import Envelope
 from podcast_digest.mail import _html_to_text
-from podcast_digest.youtube import canonical_watch_url, extract_video_id
+from podcast_digest.pipeline import _build_subject, _wrap_email
+from podcast_digest.youtube import canonical_watch_url, extract_video_id, is_youtube_url
 
 logger = logging.getLogger(__name__)
 
@@ -246,33 +249,274 @@ def _snippet(text: str, terms: list[str], *, radius: int = 160) -> str:
     return f"{prefix}{excerpt}{suffix}"
 
 
-def completed_oneoff_keys(data_dir: Path | None) -> set[tuple[str, str]]:
-    """Return ``(feed_url, guid)`` pairs for emailed episodes so completed one-offs can be hidden."""
-    db_path = _db_path(data_dir)
-    if db_path is None:
-        return set()
-    with _open_readonly(db_path) as conn:
-        rows = conn.execute(
-            "SELECT feed_url, guid FROM episodes WHERE status='emailed'"
-        ).fetchall()
-    return {(str(r["feed_url"]), str(r["guid"])) for r in rows}
-
-
-def oneoff_is_completed(
-    source: str | None, value: str | None, completed: set[tuple[str, str]],
-) -> bool:
-    if not value or not completed:
-        return False
+def oneoff_key(source: str | None, value: str | None) -> tuple[str, str] | None:
+    """Return ``(feed_url, guid)`` for a one-shot source, or ``None`` if invalid."""
+    if not value:
+        return None
     if source == "audio_url":
         guid = f"audio:{hashlib.sha1(value.encode()).hexdigest()[:16]}"
-        return (value, guid) in completed
+        return (value, guid)
     if source == "youtube_video":
         try:
             video_id = extract_video_id(value)
         except Exception:
+            return None
+        return (canonical_watch_url(video_id), f"yt:video:{video_id}")
+    return None
+
+
+def completed_oneoff_episodes(
+    data_dir: Path | None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Return ``{(feed_url, guid): metadata}`` for emailed episodes in state.db."""
+    db_path = _db_path(data_dir)
+    if db_path is None:
+        return {}
+    with _open_readonly(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT e.feed_url, e.guid, e.title, e.published_at, e.emailed_at,
+                   e.duration_seconds, COALESCE(f.name, '') AS show
+            FROM episodes e
+            LEFT JOIN feeds f ON f.url = e.feed_url
+            WHERE e.status = 'emailed'
+            """
+        ).fetchall()
+    return {
+        (str(r["feed_url"]), str(r["guid"])): {
+            "feed_url": str(r["feed_url"]),
+            "guid": str(r["guid"]),
+            "title": str(r["title"] or ""),
+            "show": str(r["show"] or ""),
+            "published_at": r["published_at"],
+            "emailed_at": r["emailed_at"],
+            "duration_seconds": r["duration_seconds"],
+        }
+        for r in rows
+    }
+
+
+def completed_oneoff_keys(data_dir: Path | None) -> set[tuple[str, str]]:
+    """Return ``(feed_url, guid)`` pairs for emailed episodes so completed one-offs can be hidden."""
+    return set(completed_oneoff_episodes(data_dir).keys())
+
+
+def oneoff_is_completed(
+    source: str | None,
+    value: str | None,
+    completed: set[tuple[str, str]] | dict[tuple[str, str], Any],
+) -> bool:
+    if not value or not completed:
+        return False
+    key = oneoff_key(source, value)
+    return key is not None and key in completed
+
+
+def is_oneoff_url(url: str | None, oneoff_urls: set[str] | None = None) -> bool:
+    """True if `url` identifies a single-episode one-shot (watch URL or known one-shot feed URL)."""
+    clean = (url or "").strip()
+    if not clean:
+        return False
+    if oneoff_urls:
+        if clean in oneoff_urls:
+            return True
+        canon = _canonical_episode_url(clean)
+        if canon and canon in oneoff_urls:
+            return True
+    if is_youtube_url(clean):
+        try:
+            extract_video_id(clean)
+            return True
+        except Exception:
             return False
-        return (canonical_watch_url(video_id), f"yt:video:{video_id}") in completed
     return False
+
+
+def canonical_oneoff_feed_url(source: str | None, value: str | None) -> str:
+    """Return the canonical state.db `feed_url` for a one-shot source."""
+    if not value:
+        return ""
+    if source == "audio_url":
+        return value.strip()
+    if source == "youtube_video":
+        try:
+            return canonical_watch_url(extract_video_id(value))
+        except Exception:
+            return value.strip()
+    return ""
+
+
+def find_archived_oneoff(
+    data_dir: Path | None, *, source: str, value: str
+) -> dict[str, Any] | None:
+    """Return episode metadata if this one-shot URL is already archived in state.db."""
+    db_path = _db_path(data_dir)
+    if db_path is None or not value:
+        return None
+    if source == "audio_url":
+        feed_url = value.strip()
+        guid = f"audio:{hashlib.sha1(feed_url.encode()).hexdigest()[:16]}"
+    elif source == "youtube_video":
+        try:
+            video_id = extract_video_id(value)
+        except Exception:
+            return None
+        feed_url = canonical_watch_url(video_id)
+        guid = f"yt:video:{video_id}"
+    else:
+        return None
+    with _open_readonly(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT e.feed_url, e.guid, e.title, e.published_at, e.emailed_at,
+                   e.duration_seconds, e.status, COALESCE(f.name, e.feed_url) AS show
+            FROM episodes e
+            LEFT JOIN feeds f ON f.url = e.feed_url
+            WHERE e.feed_url = ? AND e.guid = ?
+              AND (e.status = 'emailed' OR (e.summary_html IS NOT NULL AND TRIM(e.summary_html) != ''))
+            """,
+            (feed_url, guid),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "feed_url": str(row["feed_url"]),
+        "guid": str(row["guid"]),
+        "show": str(row["show"] or ""),
+        "title": str(row["title"] or ""),
+        "published_at": row["published_at"],
+        "emailed_at": row["emailed_at"],
+        "duration_seconds": row["duration_seconds"],
+        "status": str(row["status"] or ""),
+    }
+
+
+def resolve_feed_urls(
+    data_dir: Path | None, feeds: list[Any]
+) -> dict[str, set[str]]:
+    """Map each FeedEntry's `effective_id` to all known state.db `feed_url` values.
+
+    One-shots resolve strictly to their own canonical URL and never participate
+    in name-based lookups; recurring feeds ignore one-shot URLs in `state.db`
+    so same-named one-shots and recurring shows cannot bleed URLs or health.
+    """
+    mapping: dict[str, set[str]] = {}
+    oneoff_urls: set[str] = set()
+    for f in feeds:
+        fid = f.effective_id
+        urls = mapping.setdefault(fid, set())
+        if f.rss_url:
+            urls.add(f.rss_url.strip())
+        elif f.audio_url:
+            clean_audio = f.audio_url.strip()
+            urls.add(clean_audio)
+            oneoff_urls.add(clean_audio)
+        elif f.youtube_video:
+            cu = canonical_oneoff_feed_url("youtube_video", f.youtube_video)
+            if cu:
+                urls.add(cu)
+                oneoff_urls.add(cu)
+        elif f.youtube and "videos.xml" in f.youtube:
+            urls.add(f.youtube.strip())
+
+    db_path = _db_path(data_dir)
+    if db_path is None or not feeds:
+        return mapping
+
+    by_name: dict[str, list[str]] = {}
+    by_name_spec: dict[tuple[str, str], list[str]] = {}
+    for f in feeds:
+        if f.is_oneoff:
+            continue
+        name_key = f.name.strip().casefold()
+        by_name.setdefault(name_key, []).append(f.effective_id)
+        spec = (f.search or f.youtube or "").strip()
+        if spec:
+            by_name_spec.setdefault((name_key, spec), []).append(f.effective_id)
+
+    if not by_name:
+        return mapping
+
+    with _open_readonly(db_path) as conn:
+        for row in conn.execute("SELECT url, name FROM feeds"):
+            url_str = str(row["url"] or "").strip()
+            if not url_str or is_oneoff_url(url_str, oneoff_urls):
+                continue
+            key = str(row["name"] or "").strip().casefold()
+            for fid in by_name.get(key, ()):
+                mapping[fid].add(url_str)
+        try:
+            for row in conn.execute("SELECT name, source_spec, url FROM resolved_urls"):
+                url_str = str(row["url"] or "").strip()
+                if not url_str or is_oneoff_url(url_str, oneoff_urls):
+                    continue
+                name_key = str(row["name"] or "").strip().casefold()
+                spec_key = str(row["source_spec"] or "").strip()
+                targets = by_name_spec.get((name_key, spec_key)) or by_name.get(name_key) or []
+                for fid in targets:
+                    mapping[fid].add(url_str)
+        except sqlite3.OperationalError:
+            with contextlib.suppress(sqlite3.OperationalError):
+                for row in conn.execute("SELECT name, url FROM resolved_urls"):
+                    url_str = str(row["url"] or "").strip()
+                    if not url_str or is_oneoff_url(url_str, oneoff_urls):
+                        continue
+                    key = str(row["name"] or "").strip().casefold()
+                    for fid in by_name.get(key, ()):
+                        mapping[fid].add(url_str)
+    return mapping
+
+
+def feed_health_map(
+    data_dir: Path | None, feeds: list[Any]
+) -> dict[str, dict[str, Any]]:
+    """Return `{feed_id: {last_episode_at, last_error, last_polled_at}}` from state.db."""
+    url_map = resolve_feed_urls(data_dir, feeds)
+    result: dict[str, dict[str, Any]] = {
+        f.effective_id: {"last_episode_at": None, "last_error": None, "last_polled_at": None}
+        for f in feeds
+    }
+    db_path = _db_path(data_dir)
+    if db_path is None or not feeds:
+        return result
+
+    with _open_readonly(db_path) as conn:
+        feed_rows = {
+            str(r["url"]): (r["last_polled_at"], r["last_error"])
+            for r in conn.execute("SELECT url, last_polled_at, last_error FROM feeds")
+        }
+        ep_rows = {
+            str(r["feed_url"]): r["last_ep"]
+            for r in conn.execute(
+                """
+                SELECT feed_url, MAX(COALESCE(emailed_at, published_at, updated_at)) AS last_ep
+                FROM episodes
+                GROUP BY feed_url
+                """
+            )
+        }
+    for f in feeds:
+        fid = f.effective_id
+        urls = url_map.get(fid, set())
+        last_ep: str | None = None
+        last_err: str | None = None
+        last_polled: str | None = None
+        for u in urls:
+            ep_ts = ep_rows.get(u)
+            if ep_ts and (last_ep is None or str(ep_ts) > last_ep):
+                last_ep = str(ep_ts)
+            if u in feed_rows:
+                polled, err = feed_rows[u]
+                if polled and (last_polled is None or str(polled) > last_polled):
+                    last_polled = str(polled)
+                if err and not last_err:
+                    last_err = str(err)
+        result[fid] = {
+            "last_episode_at": last_ep,
+            "last_error": last_err,
+            "last_polled_at": last_polled,
+        }
+    return result
 
 
 def digest_status(data_dir: Path | None, *, limit: int = 10) -> dict[str, Any]:
@@ -300,6 +544,14 @@ def digest_status(data_dir: Path | None, *, limit: int = 10) -> dict[str, Any]:
             (MAX_ATTEMPTS, SUMMARIZE_TRANSPORT_HARD_CAP),
         ).fetchone()
         counts["failed_retired"] = int(failed_retired["n"]) if failed_retired else 0
+
+        active_stage_rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM episodes "
+            "WHERE status != 'emailed' AND attempts < ? AND summarize_attempts < ? "
+            "GROUP BY status",
+            (MAX_ATTEMPTS, SUMMARIZE_TRANSPORT_HARD_CAP),
+        ).fetchall()
+        active_counts: dict[str, int] = {str(r["status"]): int(r["n"]) for r in active_stage_rows}
 
         held_rows = conn.execute(
             "SELECT operation_id, show, feed_url, guid, updated_at, last_error "
@@ -348,6 +600,7 @@ def digest_status(data_dir: Path | None, *, limit: int = 10) -> dict[str, Any]:
     return {
         "available": True,
         "counts": counts,
+        "active_counts": active_counts,
         "recent_delivered": [
             {
                 "show": r["show"],
@@ -624,6 +877,50 @@ def search_transcripts(
     }
 
 
+def recent_episodes_for_web(
+    data_dir: Path | None,
+    *,
+    feed: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Return recent summarized/transcribed episodes for browsing in the Web UI."""
+    db_path = _db_path(data_dir)
+    if db_path is None or data_dir is None:
+        return []
+    bounded = max(1, min(int(limit), 50))
+    feed_filter = feed.strip() if feed else ""
+    where = "WHERE (e.summary_html IS NOT NULL AND TRIM(e.summary_html) != '') OR e.transcript_path IS NOT NULL"
+    params: list[Any] = []
+    if feed_filter:
+        where += " AND lower(COALESCE(f.name, e.feed_url)) = lower(?)"
+        params.append(feed_filter)
+    sql = f"""
+        SELECT e.feed_url, e.guid, e.title, e.published_at, e.emailed_at,
+               e.duration_seconds, e.transcript_path,
+               COALESCE(f.name, e.feed_url) AS show
+        FROM episodes e
+        LEFT JOIN feeds f ON f.url = e.feed_url
+        {where}
+        ORDER BY COALESCE(e.emailed_at, e.published_at, e.updated_at) DESC
+        LIMIT ?
+    """
+    with _open_readonly(db_path) as conn:
+        rows = conn.execute(sql, [*params, bounded]).fetchall()
+    return [
+        {
+            "show": str(r["show"] or ""),
+            "title": str(r["title"] or ""),
+            "guid": str(r["guid"]),
+            "feed_url": str(r["feed_url"]),
+            "published_at": r["published_at"],
+            "emailed_at": r["emailed_at"],
+            "duration_seconds": r["duration_seconds"],
+            "has_transcript": _has_transcript(data_dir, r["transcript_path"]),
+        }
+        for r in rows
+    ]
+
+
 def get_episode(
     data_dir: Path | None,
     *,
@@ -707,7 +1004,11 @@ def get_episode(
         return {"available": True, "found": False, "query_or_guid": query_or_guid}
 
     t_kind, t_text = _read_transcript(data_dir, row["transcript_path"])
-    summary_text = _html_to_text(row["summary_html"]).strip() if row["summary_html"] else None
+    from podcast_digest.sanitize import sanitize_summary_html
+
+    raw_summary_html = str(row["summary_html"]) if row["summary_html"] else ""
+    clean_summary_html = sanitize_summary_html(raw_summary_html).strip() if raw_summary_html else None
+    summary_text = _html_to_text(raw_summary_html).strip() if raw_summary_html else None
     result: dict[str, Any] = {
         "available": True,
         "found": True,
@@ -720,6 +1021,7 @@ def get_episode(
         "duration_seconds": row["duration_seconds"],
         "status": row["status"],
         "summary": summary_text,
+        "summary_html": clean_summary_html,
         "transcript_kind": t_kind,
         "transcript_total_chars": len(t_text) if t_text is not None else 0,
     }
@@ -733,3 +1035,266 @@ def get_episode(
         result["transcript_truncated"] = False
         result["transcript"] = None
     return result
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _canonical_episode_url(raw_url: str) -> str:
+    ep_url = raw_url.strip()
+    if ep_url and ("youtube.com" in ep_url or "youtu.be" in ep_url):
+        try:
+            return canonical_watch_url(extract_video_id(ep_url))
+        except Exception:
+            return ep_url
+    return ep_url
+
+
+def _safe_attachment_slug(text: str, *, max_len: int = 80) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", text).strip("-").lower()
+    return (slug[:max_len].strip("-") or "transcript")
+
+
+def list_recent_episodes(
+    data_dir: Path | None,
+    *,
+    from_date: str,
+    to_date: str | None = None,
+    shows: list[str] | None = None,
+    exact_shows: list[str] | None = None,
+    feed_urls: set[str] | None = None,
+    query: str | None = None,
+    limit: int = 30,
+    max_summary_chars: int = 2_500,
+    delivered_only: bool = False,
+    include_summary: bool = True,
+) -> dict[str, Any]:
+    """Return recently summarized episodes in a UTC date window for downstream digest synthesis."""
+    db_path = _db_path(data_dir)
+    if db_path is None or data_dir is None:
+        return {
+            "ok": False,
+            "available": False,
+            "reason": "state.db is not available (set PODCAST_DIGEST_DATA_DIR)",
+        }
+    from_clean = from_date.strip()
+    if not _ISO_DATE_RE.fullmatch(from_clean):
+        raise ValueError("from_date must be YYYY-MM-DD")
+    to_clean = to_date.strip() if to_date else None
+    if to_clean is not None and not _ISO_DATE_RE.fullmatch(to_clean):
+        raise ValueError("to_date must be YYYY-MM-DD")
+
+    limit = max(1, min(int(limit), 50))
+    max_summary_chars = max(200, min(int(max_summary_chars), 8_000))
+    show_filters = [s.strip().casefold() for s in (shows or []) if s and s.strip()]
+    exact_show_filters = [s.strip().casefold() for s in (exact_shows or []) if s and s.strip()]
+    terms = [t for t in re.split(r"\s+", (query or "").strip().casefold()) if t]
+
+    if feed_urls is not None and not feed_urls:
+        return {
+            "ok": True,
+            "available": True,
+            "from_date": from_clean,
+            "to_date": to_clean,
+            "count": 0,
+            "episodes": [],
+        }
+
+    status_clause = (
+        "e.status = 'emailed' AND e.emailed_at IS NOT NULL"
+        if delivered_only
+        else "e.status IN ('emailed', 'summarized')"
+    )
+    sql = f"""
+        SELECT e.feed_url, e.guid, e.title, e.published_at, e.emailed_at, e.updated_at,
+               e.duration_seconds, e.audio_url, e.summary_html, e.status,
+               COALESCE(f.name, e.feed_url) AS show
+        FROM episodes e
+        LEFT JOIN feeds f ON f.url = e.feed_url
+        WHERE {status_clause}
+          AND e.summary_html IS NOT NULL
+          AND TRIM(e.summary_html) != ''
+          AND substr(COALESCE(e.emailed_at, e.updated_at), 1, 10) >= ?
+    """
+    params: list[Any] = [from_clean]
+    if to_clean is not None:
+        sql += " AND substr(COALESCE(e.emailed_at, e.updated_at), 1, 10) <= ?"
+        params.append(to_clean)
+    if feed_urls is not None:
+        sorted_urls = sorted(feed_urls)
+        placeholders = ",".join("?" for _ in sorted_urls)
+        sql += f" AND e.feed_url IN ({placeholders})"
+        params.extend(sorted_urls)
+    if exact_show_filters:
+        placeholders = ",".join("?" for _ in exact_show_filters)
+        sql += f" AND lower(COALESCE(f.name, e.feed_url)) IN ({placeholders})"
+        params.extend(exact_show_filters)
+    sql += " ORDER BY COALESCE(e.emailed_at, e.updated_at) DESC LIMIT 200"
+
+    with _open_readonly(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    episodes: list[dict[str, Any]] = []
+    for row in rows:
+        show_name = str(row["show"] or "").strip()
+        if exact_show_filters and show_name.casefold() not in exact_show_filters:
+            continue
+        if show_filters and not any(sf in show_name.casefold() for sf in show_filters):
+            continue
+        title = str(row["title"] or "").strip()
+        summary_text = ""
+        if include_summary or terms:
+            summary_text = _html_to_text(str(row["summary_html"])).strip()
+            if not summary_text:
+                continue
+        if terms:
+            haystack = f"{show_name} {title} {summary_text}".casefold()
+            if not all(term in haystack for term in terms):
+                continue
+        ep_url = _canonical_episode_url(str(row["audio_url"] or ""))
+        episodes.append({
+            "guid": str(row["guid"]),
+            "feed_url": str(row["feed_url"]),
+            "show": show_name,
+            "title": title,
+            "published_at": row["published_at"],
+            "emailed_at": row["emailed_at"] or row["updated_at"],
+            "duration_seconds": row["duration_seconds"],
+            "url": ep_url,
+            "summary": summary_text[:max_summary_chars] if include_summary else "",
+        })
+        if len(episodes) >= limit:
+            break
+
+    return {
+        "ok": True,
+        "available": True,
+        "from_date": from_clean,
+        "to_date": to_clean,
+        "count": len(episodes),
+        "episodes": episodes,
+    }
+
+
+def get_episode_envelope(
+    data_dir: Path | None,
+    *,
+    feed_url: str,
+    guid: str,
+    include_attachments: bool = True,
+) -> dict[str, Any]:
+    """Return one episode's rendered classic email envelope without legacy recipient addresses."""
+    db_path = _db_path(data_dir)
+    if db_path is None or data_dir is None:
+        return {
+            "ok": False,
+            "available": False,
+            "reason": "state.db is not available (set PODCAST_DIGEST_DATA_DIR)",
+        }
+    clean_feed = feed_url.strip()
+    clean_guid = guid.strip()
+    if not clean_feed or not clean_guid:
+        raise ValueError("feed_url and guid are required")
+
+    with _open_readonly(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT e.feed_url, e.guid, e.title, e.published_at, e.emailed_at, e.updated_at,
+                   e.duration_seconds, e.audio_url, e.summary_html, e.transcript_path,
+                   COALESCE(f.name, e.feed_url) AS show
+            FROM episodes e
+            LEFT JOIN feeds f ON f.url = e.feed_url
+            WHERE e.feed_url = ? AND e.guid = ?
+              AND e.summary_html IS NOT NULL
+              AND TRIM(e.summary_html) != ''
+            """,
+            (clean_feed, clean_guid),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "found": False, "error": "episode not found"}
+        deliv = conn.execute(
+            "SELECT envelope FROM digest_deliveries WHERE feed_url = ? AND guid = ?",
+            (clean_feed, clean_guid),
+        ).fetchone()
+
+    show_name = str(row["show"] or "").strip()
+    title = str(row["title"] or "").strip()
+    audio_url = str(row["audio_url"] or "").strip()
+    ep_url = _canonical_episode_url(audio_url)
+    from podcast_digest.pipeline import _link_youtube_timestamps
+    from podcast_digest.sanitize import sanitize_summary_html
+
+    clean_summary_html = _link_youtube_timestamps(
+        sanitize_summary_html(str(row["summary_html"])),
+        audio_url,
+    ).strip()
+    summary_text = _html_to_text(str(row["summary_html"])).strip()
+
+    attachments: list[dict[str, str]] = []
+    if deliv is not None and deliv["envelope"]:
+        # Project strictly subject/body_html/attachments; never expose legacy `to`.
+        env = Envelope.parse(str(deliv["envelope"]))
+        subject = env.subject
+        body_html = env.body_html
+        if include_attachments:
+            for att in env.attachments:
+                if not att.content:
+                    continue
+                attachments.append({
+                    "filename": att.name,
+                    "content_type": att.content_type,
+                    "content_base64": base64.b64encode(att.content).decode("ascii"),
+                })
+    else:
+        subject = _build_subject(show_name, title, row["duration_seconds"])
+        body_html = _wrap_email(
+            str(row["summary_html"]),
+            show_name,
+            title,
+            audio_url,
+            published_at=row["published_at"],
+            duration_seconds=row["duration_seconds"],
+        )
+
+    if include_attachments and not attachments:
+        # Finalized digest_deliveries rows prune attachment bytes from JSON;
+        # fall back to the transcript file on disk so callers still receive it.
+        t_kind, t_text = _read_transcript(data_dir, row["transcript_path"])
+        if t_kind and t_text:
+            ext = "md" if t_kind == "cleaned" else "txt"
+            ctype = (
+                "text/markdown; charset=utf-8"
+                if t_kind == "cleaned"
+                else "text/plain; charset=utf-8"
+            )
+            slug = _safe_attachment_slug(f"{show_name}-{title}")
+            attachments.append({
+                "filename": f"{slug}.{ext}",
+                "content_type": ctype,
+                "content_base64": base64.b64encode(t_text.encode("utf-8")).decode("ascii"),
+            })
+
+    from podcast_digest_mcp.identity import BUILD as mcp_build
+
+    return {
+        "ok": True,
+        "found": True,
+        "show": show_name,
+        "title": title,
+        "guid": str(row["guid"]),
+        "feed_url": str(row["feed_url"]),
+        "url": ep_url,
+        "published_at": row["published_at"],
+        "emailed_at": row["emailed_at"] or row["updated_at"],
+        "duration_seconds": row["duration_seconds"],
+        "subject": subject,
+        "body_html": body_html,
+        "summary_html": clean_summary_html,
+        "summary_text": summary_text,
+        "producer": {
+            "service": mcp_build.service,
+            "version": mcp_build.version,
+            "source_revision": mcp_build.source_revision,
+        },
+        "attachments": attachments,
+    }

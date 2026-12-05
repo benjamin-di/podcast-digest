@@ -86,6 +86,28 @@ async def test_download_non_4xx_block_reraises(monkeypatch, tmp_path):
         await audio.download("https://cdn.example/x.mp3", dest_dir=tmp_path, basename="ep")
 
 
+async def test_download_follows_six_hop_redirect_chain(monkeypatch, tmp_path):
+    """Multi-tracker podcast enclosures routinely chain 6+ redirects before the CDN."""
+    _content_aware_ffprobe(monkeypatch)
+    hops = [f"https://hop{i}.example.com/ep.mp3" for i in range(7)]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        idx = hops.index(url)
+        if idx < len(hops) - 1:
+            return httpx.Response(302, headers={"location": hops[idx + 1]})
+        return httpx.Response(
+            200,
+            content=GOOD_AUDIO,
+            headers={"content-type": "audio/mpeg", "content-length": str(len(GOOD_AUDIO))},
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        out = await audio.download(hops[0], dest_dir=tmp_path, basename="ep", client=client)
+    assert out.read_bytes() == GOOD_AUDIO
+
+
 async def test_curl_follows_validated_redirect(monkeypatch, tmp_path):
     """The Substack shape: httpx is blocked on hop 1, so curl receives an
     UNRESOLVED redirect — it must follow the 307 (discarding the stub body)

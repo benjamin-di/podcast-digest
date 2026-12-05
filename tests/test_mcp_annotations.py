@@ -18,6 +18,7 @@ def test_tool_annotations(monkeypatch, tmp_path):
     read_only = {name for name, t in tools.items() if t.annotations and t.annotations.read_only_hint}
     assert read_only == {
         "preview",
+        "search_podcasts",
         "subscription_list",
         "digest_status",
         "search_transcripts",
@@ -25,9 +26,15 @@ def test_tool_annotations(monkeypatch, tmp_path):
     }
     assert all(t.annotations is not None for t in tools.values())
     assert all(t.annotations.title for t in tools.values())
-    assert all(t.annotations.destructive_hint is False for name, t in tools.items() if name != "subscription_remove")
+    destructive = {"subscription_remove", "library_remove"}
+    assert all(
+        t.annotations.destructive_hint is False
+        for name, t in tools.items()
+        if name not in destructive
+    )
     assert all(t.annotations.idempotent_hint is True for t in tools.values())
     assert tools["subscription_remove"].annotations.destructive_hint is True
+    assert tools["library_remove"].annotations.destructive_hint is True
     assert tools["ingest"].annotations.destructive_hint is False
     assert all("feeds.toml" not in (t.description or "") for t in tools.values())
     assert mcp.instructions and len(mcp.instructions) < 450

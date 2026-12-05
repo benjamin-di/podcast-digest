@@ -94,7 +94,7 @@ async def download(
 
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_MAX_REDIRECTS = 5
+_MAX_REDIRECTS = 10
 
 
 async def _download_stream(

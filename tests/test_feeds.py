@@ -180,3 +180,70 @@ async def test_fetch_rss_curl_stub_rejected(monkeypatch):
     async with httpx.AsyncClient(transport=transport) as client:
         with pytest.raises(feeds.FeedError, match="does not look like"):
             await feeds.fetch_rss("https://api.substack.example/feed.rss", client=client)
+
+
+async def test_fetch_rss_falls_back_to_curl_on_502(monkeypatch):
+    """Worker-proxied feeds can surface origin TLS-fingerprint blocks as 502;
+    fetch_rss must retry via curl just like 403/429."""
+    from podcast_digest import feeds
+
+    calls = _scripted_curl(monkeypatch, [(200, "", RSS_MIN)])
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(502, text="Failed to fetch origin feed")
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        body = await feeds.fetch_rss("https://worker.example.com/feed.rss", client=client)
+    assert body == RSS_MIN
+    assert calls == ["https://worker.example.com/feed.rss"]
+
+
+async def test_fetch_rss_502_raises_when_curl_also_fails(monkeypatch):
+    """A genuine 502 outage still fails loudly as FeedError after curl fails."""
+    from podcast_digest import feeds
+
+    async def fail_run_capture(cmd, *, timeout, label, env=None):
+        return 22, b"", b"curl: (22) The requested URL returned error: 502"
+
+    monkeypatch.setattr("podcast_digest.curlfetch.run_capture", fail_run_capture)
+    transport = httpx.MockTransport(lambda req: httpx.Response(502))
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(feeds.FeedError, match="502"):
+            await feeds.fetch_rss("https://broken.example.com/feed.rss", client=client)
+
+
+async def test_fetch_rss_retries_once_on_remote_protocol_error():
+    """A stale keep-alive socket disconnect (RemoteProtocolError) retries once cleanly."""
+    from podcast_digest import feeds
+
+    attempts = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.Response(200, content=RSS_MIN)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        body = await feeds.fetch_rss("https://cdn.example.com/feed.rss", client=client)
+    assert body == RSS_MIN
+    assert attempts == 2
+
+
+async def test_fetch_rss_remote_protocol_error_twice_raises():
+    """Persistent RemoteProtocolError still surfaces after the single retry."""
+    from podcast_digest import feeds
+
+    attempts = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await feeds.fetch_rss("https://cdn.example.com/feed.rss", client=client)
+    assert attempts == 2

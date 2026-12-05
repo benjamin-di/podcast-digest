@@ -1,6 +1,6 @@
 [project]
 name = "podcast-digest"
-version = "1.8.1"
+version = "1.12.5"
 description = "Follow podcasts and YouTube, transcribe locally with whisper.cpp, email an LLM-written summary of every new episode."
 readme = "README.md"
 license = "MIT"
@@ -74,6 +74,8 @@ test = [
 ]
 mcp = [
     "fastmcp>=4.0.10,<5",
+    "python-multipart>=0.0.20,<1",
+    "signin-window[oidc]>=0.15.0,<0.16",
     "tomlkit>=0.13",
 ]
 

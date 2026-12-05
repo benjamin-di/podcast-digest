@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import httpx
 
 LOOKUP_URL = "https://itunes.apple.com/lookup"
+SEARCH_URL = "https://itunes.apple.com/search"
 
 
 @dataclass(frozen=True)
@@ -78,3 +79,33 @@ async def lookup_podcast(collection_id: str, *, http: httpx.AsyncClient) -> Appl
                 rss_url=str(feed),
             )
     raise ValueError(f"iTunes Lookup returned no feedUrl for collectionId={collection_id}")
+
+
+async def search_podcasts(
+    query: str, *, limit: int = 10, http: httpx.AsyncClient
+) -> list[dict[str, str | int | None]]:
+    """Search Apple Podcasts via the public iTunes Search API."""
+    term = query.strip()
+    if not term:
+        return []
+    bounded = max(1, min(int(limit), 25))
+    r = await http.get(
+        SEARCH_URL,
+        params={"media": "podcast", "entity": "podcast", "term": term, "limit": bounded},
+    )
+    r.raise_for_status()
+    results: list[dict[str, str | int | None]] = []
+    for item in r.json().get("results") or []:
+        feed_url = str(item.get("feedUrl") or "").strip()
+        if not feed_url:
+            continue
+        results.append({
+            "collection_id": str(item.get("collectionId") or ""),
+            "name": str(item.get("collectionName") or item.get("trackName") or "Podcast").strip(),
+            "artist": str(item.get("artistName") or "").strip(),
+            "rss_url": feed_url,
+            "artwork_url": str(item.get("artworkUrl100") or item.get("artworkUrl60") or "").strip(),
+            "genre": str(item.get("primaryGenreName") or "").strip(),
+            "track_count": int(item["trackCount"]) if item.get("trackCount") is not None else None,
+        })
+    return results

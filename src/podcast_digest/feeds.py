@@ -140,34 +140,47 @@ async def fetch_page(url: str, *, client: httpx.AsyncClient) -> bytes:
     Follows validated redirects explicitly with ``follow_redirects=False`` so
     intermediate redirect bodies are closed without buffering into memory.
     Some hosts (e.g. Substack behind Cloudflare) fingerprint-block httpx's TLS
-    stack with a 403/429 while serving `curl` fine. For those we fall back to a
-    curl subprocess (curl ships in the image) rather than giving up.
+    stack with a 403/429 — or 502 when a Cloudflare Worker proxies the blocked
+    origin — while serving `curl` fine. For those we fall back to a curl
+    subprocess (curl ships in the image) rather than giving up.
     """
     current = url
     try:
         for hop in range(_MAX_REDIRECTS + 1):
             await validate_outbound_url_async(current)
-            async with client.stream(
-                "GET", current, headers={"User-Agent": USER_AGENT}, follow_redirects=False,
-            ) as r:
-                location = r.headers.get("location")
-                if r.status_code in _REDIRECT_STATUSES and location:
-                    if hop >= _MAX_REDIRECTS:
-                        raise FeedError(f"too many redirects fetching {url}")
-                    current = urljoin(current, location)
-                    continue
-                r.raise_for_status()
-                chunks: list[bytes] = []
-                size = 0
-                async for chunk in r.aiter_bytes():
-                    size += len(chunk)
-                    if size > MAX_PAGE_BYTES:
-                        raise FeedError(f"response from {current} exceeded {MAX_PAGE_BYTES} byte limit")
-                    chunks.append(chunk)
-                return b"".join(chunks)
+            for attempt in range(2):
+                try:
+                    async with client.stream(
+                        "GET", current, headers={"User-Agent": USER_AGENT}, follow_redirects=False,
+                    ) as r:
+                        location = r.headers.get("location")
+                        if r.status_code in _REDIRECT_STATUSES and location:
+                            if hop >= _MAX_REDIRECTS:
+                                raise FeedError(f"too many redirects fetching {url}")
+                            current = urljoin(current, location)
+                            break
+                        r.raise_for_status()
+                        chunks: list[bytes] = []
+                        size = 0
+                        async for chunk in r.aiter_bytes():
+                            size += len(chunk)
+                            if size > MAX_PAGE_BYTES:
+                                raise FeedError(
+                                    f"response from {current} exceeded {MAX_PAGE_BYTES} byte limit"
+                                )
+                            chunks.append(chunk)
+                        return b"".join(chunks)
+                except httpx.RemoteProtocolError:
+                    if attempt == 0:
+                        logger.warning(
+                            "feeds.remote_disconnect url=%s — retrying once on fresh connection",
+                            current,
+                        )
+                        continue
+                    raise
         raise FeedError(f"too many redirects fetching {url}")
     except httpx.HTTPStatusError as e:
-        if e.response.status_code not in (403, 429):
+        if e.response.status_code not in (403, 429, 502):
             raise
         logger.warning(
             "feeds.fetch_blocked status=%d url=%s — retrying via curl",

@@ -30,7 +30,7 @@ from .proc import run_capture
 
 logger = logging.getLogger(__name__)
 
-MAX_HOPS = 5
+MAX_HOPS = 10
 
 
 class CurlFetchError(RuntimeError):

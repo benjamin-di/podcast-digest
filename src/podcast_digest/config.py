@@ -6,6 +6,7 @@ can be edited without a rebuild.
 """
 from __future__ import annotations
 
+import hashlib
 import tomllib
 from pathlib import Path
 from typing import Any, Literal
@@ -19,6 +20,15 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def compute_stable_feed_id(source_kind: str, source_value: str) -> str:
+    """Deterministic URL-safe fallback ID for legacy feeds.toml entries without an explicit `id`."""
+    normalized = source_value.strip()
+    if source_kind in ("rss_url", "audio_url", "youtube"):
+        normalized = normalized.rstrip("/")
+    digest = hashlib.sha256(f"{source_kind}:{normalized}".encode()).hexdigest()[:12]
+    return f"f-{digest}"
 
 
 class Feed(BaseModel):
@@ -39,6 +49,7 @@ class Feed(BaseModel):
                          also resolves Apple Podcasts *episode* URLs to this.
     """
 
+    id: str | None = None
     name: str = Field(min_length=1)
     rss_url: str | None = None
     search: str | None = None
@@ -91,7 +102,7 @@ class Feed(BaseModel):
     max_new_per_tick: int | None = Field(default=None, ge=1)
 
     @field_validator(
-        "rss_url", "search", "youtube", "youtube_video", "audio_url",
+        "id", "rss_url", "search", "youtube", "youtube_video", "audio_url",
         mode="before",
     )
     @classmethod
@@ -153,6 +164,27 @@ class Feed(BaseModel):
         """A stable identifier safe for filesystem use."""
         slug = "".join(c if c.isalnum() or c in "-_" else "-" for c in self.name.lower())
         return slug.strip("-") or "feed"
+
+    @property
+    def source_kind(self) -> str:
+        for key in ("rss_url", "search", "youtube", "youtube_video", "audio_url"):
+            if getattr(self, key):
+                return key
+        return "unknown"
+
+    @property
+    def source_value(self) -> str:
+        return str(getattr(self, self.source_kind, None) or "")
+
+    @property
+    def is_oneoff(self) -> bool:
+        return bool(self.youtube_video or self.audio_url)
+
+    @property
+    def effective_id(self) -> str:
+        if self.id:
+            return self.id
+        return compute_stable_feed_id(self.source_kind, self.source_value)
 
 
 class FeedsFile(BaseModel):
@@ -263,7 +295,7 @@ class Settings(BaseSettings):
     # "smtp" (any mail server) or "graph" (Microsoft 365 via the Graph API with
     # an app registration holding Mail.Send). Unset = "graph" when all three
     # Graph credentials are present, else "smtp".
-    PODCAST_DIGEST_MAILER: Literal["smtp", "graph"] | None = None
+    PODCAST_DIGEST_MAILER: Literal["smtp", "graph", "none"] | None = None
     PODCAST_DIGEST_MAIL_FROM: str = ""
     PODCAST_DIGEST_SMTP_HOST: str = ""
     PODCAST_DIGEST_SMTP_PORT: int = Field(default=587, ge=1, le=65535)
@@ -281,6 +313,10 @@ class Settings(BaseSettings):
     # --- Paths ------------------------------------------------------------
     PODCAST_DIGEST_DATA_DIR: Path = Path("/data")
     PODCAST_DIGEST_CONFIG: Path = Path("/app/feeds.toml")
+    # Optional JSON file written by podcast-digest-mcp listing feed_ids with >=1
+    # follower. When set and enabled, recurring feeds not in this set are paused
+    # (skipped) during ticks without removing them from feeds.toml.
+    PODCAST_DIGEST_ACTIVE_FEEDS_FILE: Path | None = None
 
     # --- Transcription ----------------------------------------------------
     PODCAST_DIGEST_WHISPER_BIN: str = "/usr/local/bin/whisper-cli"
@@ -406,7 +442,7 @@ class Settings(BaseSettings):
         return None
 
     @property
-    def mailer_backend(self) -> Literal["smtp", "graph"]:
+    def mailer_backend(self) -> Literal["smtp", "graph", "none"]:
         if self.PODCAST_DIGEST_MAILER:
             return self.PODCAST_DIGEST_MAILER
         graph = (

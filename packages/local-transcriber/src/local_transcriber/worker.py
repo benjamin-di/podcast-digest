@@ -10,11 +10,12 @@ import resource
 import signal
 import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 
 from .identity import BUILD
-from .models import PARAKEET_MODEL_NAME, ParakeetConfig
+from .models import PARAKEET_MODEL_NAME, QWEN_MODEL_NAME, ParakeetConfig, QwenConfig
 from .remote import (
     _CHUNK,
     _MAX_HEADER,
@@ -39,13 +40,15 @@ def _positive(value: str) -> int:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, required=True)
+    parser.add_argument("--qwen-model-dir", type=Path, default=None)
     parser.add_argument("--lock-path", type=Path, required=True)
+    parser.add_argument("--lock-wait", type=int, default=30)
     parser.add_argument("--threads", type=int, choices=range(1, 33), default=4)
     parser.add_argument("--timeout", type=_positive, default=3600)
     return parser
 
 
-def _validate_wav(path: Path) -> None:
+def _validate_wav(path: Path) -> float:
     try:
         with wave.open(str(path), "rb") as media:
             if (media.getnchannels(), media.getsampwidth(), media.getframerate()) != (1, 2, 16_000):
@@ -53,15 +56,33 @@ def _validate_wav(path: Path) -> None:
             frames = media.getnframes()
             if not 0 < frames * 2 <= path.stat().st_size - 44:
                 raise WorkerError("invalid PCM data length")
+            return frames / 16_000.0
     except (wave.Error, EOFError):
         raise WorkerError("invalid WAV input") from None
 
 
+def _acquire_lock(lock_file, wait_seconds: int) -> None:
+    deadline = time.monotonic() + max(0, int(wait_seconds))
+    while True:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
+
+
 async def _infer(
-    reader: asyncio.StreamReader, wav_path: Path, output_path: Path, config: ParakeetConfig
+    reader: asyncio.StreamReader,
+    wav_path: Path,
+    output_path: Path,
+    config: ParakeetConfig | QwenConfig,
+    *,
+    engine: str = "parakeet",
 ) -> tuple[str, str]:
     # A closed transport must not leave an orphan inference occupying the slot.
-    inference = asyncio.create_task(_run_sherpa(wav_path, output_path, "parakeet", config))
+    inference = asyncio.create_task(_run_sherpa(wav_path, output_path, engine, config))
     disconnect = asyncio.create_task(reader.read(1))
     try:
         await asyncio.wait((inference, disconnect), return_when=asyncio.FIRST_COMPLETED)
@@ -95,19 +116,27 @@ async def _serve(args: argparse.Namespace, reader: asyncio.StreamReader) -> None
         json_path = Path(directory) / "result.json"
         async with asyncio.timeout(180):
             header = await _read_header(reader)
-            if header.get("model") != PARAKEET_MODEL_NAME:
+            requested_model = header.get("model")
+            if requested_model == PARAKEET_MODEL_NAME:
+                engine = "parakeet"
+                config: ParakeetConfig | QwenConfig = ParakeetConfig(args.model_dir, args.threads)
+            elif requested_model == QWEN_MODEL_NAME and args.qwen_model_dir is not None:
+                engine = "qwen"
+                config = QwenConfig(args.qwen_model_dir, args.threads)
+            else:
                 raise WorkerError("model unavailable")
             with wav_path.open("wb") as dest:
                 await _read_body(reader, dest, _bounded_size(header, "wav_size", _MAX_WAV))
-        _validate_wav(wav_path)
-        config = ParakeetConfig(args.model_dir, args.threads)
-        version_used, digest = await _infer(reader, wav_path, json_path, config)
+        duration_s = _validate_wav(wav_path)
+        infer_timeout = max(args.timeout, int(duration_s * 4.0) + 120)
+        async with asyncio.timeout(infer_timeout):
+            version_used, digest = await _infer(reader, wav_path, json_path, config, engine=engine)
         json_size = json_path.stat().st_size
         if not 0 < json_size <= _MAX_JSON:
             raise WorkerError("artifact size outside worker limit")
         load_whisper_json(json_path)
         reply = _encode_header({
-            "version": 1, "model": PARAKEET_MODEL_NAME,
+            "version": 1, "model": requested_model,
             "engine_version": version_used, "threads": args.threads,
             "model_sha256": digest, "source_revision": BUILD.source_revision,
             "json_size": json_size,
@@ -154,7 +183,7 @@ def main() -> int:
         _limit(resource.RLIMIT_FSIZE, _MAX_WAV)
         _limit(resource.RLIMIT_CORE, 0)
         with args.lock_path.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _acquire_lock(lock, args.lock_wait)
             asyncio.run(_run(args))
     except BlockingIOError:
         return 75

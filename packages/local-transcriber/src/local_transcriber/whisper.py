@@ -431,7 +431,9 @@ def load_whisper_json(
 
     if strict_parakeet:
         rows = data.get("transcription")
-        if data.get("source") != {"kind": "parakeet"} or not isinstance(rows, list) or not rows:
+        source = data.get("source")
+        valid_source = isinstance(source, dict) and source.get("kind") in {"parakeet", "qwen"}
+        if not valid_source or not isinstance(rows, list) or not rows:
             raise TranscriptionError("invalid Parakeet transcript")
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("text"), str) or not row["text"].strip():

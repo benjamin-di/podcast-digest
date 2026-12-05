@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import re
@@ -148,6 +149,27 @@ async def run_tick(
         lock.close()  # releases the flock
 
 
+def _load_active_feed_ids(path: Path | None) -> set[str] | None:
+    """Read the atomic active_feed_ids.json exported by the MCP follow store.
+
+    Returns a set of active feed_ids when configured, present, and enabled;
+    otherwise returns None so all feeds are polled as usual.
+    """
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("active_feeds.read_failed path=%s err=%s", path, exc)
+        return None
+    if not isinstance(data, dict) or data.get("enabled") is not True:
+        return None
+    raw_ids = data.get("active_feed_ids")
+    if not isinstance(raw_ids, list):
+        return None
+    return {str(item).strip() for item in raw_ids if str(item).strip()}
+
+
 async def _run_tick_locked(
     *,
     settings: Settings,
@@ -164,6 +186,7 @@ async def _run_tick_locked(
     # as seen, so this one never re-sends them. Disabled (no-op) unless
     # PODCAST_DIGEST_EMITTED_LOG is set. See emitted.py.
     emitted = EmittedLog.load(settings.PODCAST_DIGEST_EMITTED_LOG)
+    active_feed_ids = _load_active_feed_ids(settings.PODCAST_DIGEST_ACTIVE_FEEDS_FILE)
     if not dry_run:
         finalize_deliveries(db, emitted)
     async with build_async_client(
@@ -173,6 +196,20 @@ async def _run_tick_locked(
     ) as client:
         for feed in feeds_file.feeds:
             if only_feed and feed.name != only_feed:
+                continue
+            if (
+                active_feed_ids is not None
+                and not feed.is_oneoff
+                and feed.effective_id not in active_feed_ids
+            ):
+                stats["paused_feeds"] = stats.get("paused_feeds", 0) + 1
+                event(
+                    logger,
+                    logging.INFO,
+                    "feed.paused_no_followers",
+                    feed=feed.name,
+                    feed_id=feed.effective_id,
+                )
                 continue
             stats["feeds"] += 1
             try:
