@@ -56,6 +56,7 @@ FROM ${OPENVINO_IMAGE} AS transcriber-runtime
 USER root
 
 ARG WHISPER_CPP_REF=v1.9.5
+ARG OS_SECURITY_REFRESH=2026-12-14
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -70,7 +71,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 #   libze-intel-gpu1  — Intel Level Zero GPU driver
 # Without these, OpenVINO's GPU plugin reports "no supported devices found" and
 # whisper.cpp silently falls back to CPU despite -oved GPU + /dev/dri.
-RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
+RUN echo "os-security-refresh=${OS_SECURITY_REFRESH}" >/dev/null \
+    && apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
         python3.12 python3.12-venv python3-pip \
         ffmpeg curl ca-certificates tini \
         openssh-client \

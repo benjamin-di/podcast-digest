@@ -782,3 +782,30 @@ def test_oneoff_identity_isolation_and_completed_oneoff_cards(
         assert details_html.index("Systems Design Primer") < details_html.index(
             "Quarterly Outlook Discussion"
         )
+
+
+def test_automatic_browser_entry_preserves_tab_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("PODCAST_MCP_BEARER_TOKEN", TOKEN)
+    monkeypatch.setenv("PODCAST_DIGEST_CONFIG", str(tmp_path / "feeds.toml"))
+    monkeypatch.setenv("PODCAST_DIGEST_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("PODCAST_MCP_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("PODCAST_WEB_ENABLED", "true")
+    monkeypatch.setenv("PODCAST_WEB_PUBLIC_URL", "https://podcasts.example.com")
+    monkeypatch.setenv("PODCAST_WEB_OIDC_ISSUER", "https://id.example.com")
+    monkeypatch.setenv("PODCAST_WEB_OIDC_CLIENT_ID", "podcasts")
+    monkeypatch.setenv("PODCAST_WEB_OIDC_GROUP", "podcasts")
+    _, app = build_app()
+    with TestClient(app, base_url="https://podcasts.example.com", follow_redirects=False) as client:
+        login = "/connections/login?automatic=1"
+        assert client.get("/?tab=library&q=private").headers["location"] == login + "&next=/%3Ftab%3Dlibrary"
+        assert client.get("/?tab=unknown").headers["location"] == login
+        assert client.post("/podcasts/follow").status_code == 403
+        for response in (
+            client.post("/podcasts/follow", headers={"Origin": "https://podcasts.example.com"}),
+            client.get("/podcasts/episode?guid=private"),
+        ):
+            assert response.status_code == 401
+            assert "location" not in response.headers
+            assert "no-store" in response.headers["cache-control"]
+            assert "Your sign-in has ended" in response.text
+            assert "private" not in response.text

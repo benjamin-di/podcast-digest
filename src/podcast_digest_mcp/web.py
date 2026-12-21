@@ -313,6 +313,7 @@ def create_web_app(
                 claim_names=("email", "person_id"),
             ),
             home="/",
+            return_path=lambda path: path in {"/?tab=following", "/?tab=library", "/?tab=queue", "/?tab=search"},
         )
         auth.client.client_kwargs["scope"] = "openid profile email groups"
 
@@ -369,7 +370,10 @@ def create_web_app(
             if _wants_json(request):
                 return JSONResponse({"error": "authentication required"}, status_code=401)
             if auth is not None:
-                return RedirectResponse("/connections/login", status_code=303)
+                if request.method != "GET" or request.url.path != "/":
+                    return auth.refused(request)
+                tab = request.query_params.get("tab", "")
+                return auth.entry(request, next=f"/?tab={tab}" if tab else "/")
             return _html_resp(
                 _page_shell(
                     "Sign in required",

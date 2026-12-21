@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.13.2] - 2026-12-14
+
+### Security
+
+- Force-refresh the `transcriber-runtime` Ubuntu 24.04 `apt-get upgrade` layer to pick up `libbrotli1` (`1.1.0-2ubuntu0.1`, KEV CVE-2026-111497).
+- Upgrade `certifi` to `2026.11.20` in `uv.lock` to address CVE-2026-144304 in `podcast-digest-mcp`.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with previous version.
+
+## [1.13.1] - 2026-12-14
+
+### Security
+
+- Rebuild `local-transcriber`, `podcast-digest`, and `podcast-digest-mcp` container images to pick up Ubuntu 24.04 `libbrotli1` (`1.1.0-2ubuntu0.1`, KEV CVE-2026-111497) and refreshed Python runtime dependencies.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with previous version.
+
+## [1.13.0] - 2026-12-12
+
+### Fixed
+
+- Retain the requested tab through sign-in, require a new submission after expiry and accept provider logout notifications. Browser sessions now last up to 12 hours. Configure back-channel logout before upgrading.
+
+### Upgrade
+
+- Action required: Register the browser client back-channel logout endpoint before deploying to extend session duration.
+- Rollback: compatible with 1.12.5. Restore the preceding application and its locked dependencies together.
+
 ## [1.12.5] - 2026-12-06
 
 ### Fixed
