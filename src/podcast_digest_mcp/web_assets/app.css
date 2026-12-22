@@ -350,6 +350,9 @@ a.feed-title:hover { color: var(--accent); text-decoration: underline; }
 .button.danger { background: var(--bad-bg); border-color: var(--bad-border); color: var(--bad); }
 .button.danger:hover { background: var(--danger); color: #fff; }
 .btn-sm { padding: .3rem .65rem; font-size: .82rem; }
+.button.star { font-size: 1.05rem; line-height: 1; min-width: 2.2rem; }
+.button.star.on { color: #d99a00; }
+.star-hint { margin: 0 0 .75rem; }
 
 /* Queue & search */
 .stage-grid { display: flex; gap: .6rem; flex-wrap: wrap; margin-bottom: 1rem; }

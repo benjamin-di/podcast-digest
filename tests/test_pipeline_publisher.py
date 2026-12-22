@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import httpx
+import pytest
 
 from podcast_digest.pipeline import run_tick
 
@@ -32,14 +33,14 @@ def _feed_with_transcript(tag_attrs: str = f'url="{TRANSCRIPT_URL}" type="text/v
     return body.encode()
 
 
-def _vtt(minutes: int = 90) -> str:
+def _vtt(minutes: int = 90, speakers: tuple[str, str] | None = ("Ana", "Bo")) -> str:
     lines = ["WEBVTT", ""]
     for i in range(minutes * 10):
         s, e = i * 6, i * 6 + 5
         stamp = lambda t: f"{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}.000"  # noqa: E731
-        speaker = "Ana" if (i // 5) % 2 == 0 else "Bo"
+        voice = f"<v {speakers[(i // 5) % 2]}>" if speakers else ""
         lines += [f"{stamp(s)} --> {stamp(e)}",
-                  f"<v {speaker}>publisher words {i} " + "lorem " * 8, ""]
+                  f"{voice}publisher words {i} " + "lorem " * 8, ""]
     return "\n".join(lines)
 
 
@@ -96,6 +97,29 @@ async def test_publisher_transcript_is_the_cleaned_attachment_without_an_llm_pas
     assert att.name.endswith(".md")
     assert b"transcript from the publisher" in att.content
     assert b"**Ana:** publisher words 0" in att.content
+
+
+@pytest.mark.parametrize("speakers", [("Speaker 1", "Speaker 2"), ("SPEAKER_00", "SPEAKER_01"), None])
+async def test_publisher_transcript_without_names_gets_the_cleanup_pass(
+    speakers, settings, db, feeds_file, mock_llm, mock_transcribe, mock_http, monkeypatch,
+):
+    settings.PODCAST_DIGEST_ATTACH_TRANSCRIPT = "cleaned"
+    seen: list[str] = []
+    monkeypatch.setattr(
+        "podcast_digest.pipeline.clean_transcript",
+        lambda inp, **_kw: seen.append(inp.transcript_text) or "**Ana Alvarez:** cleaned words",
+    )
+    _serve(mock_http, transcript=httpx.Response(200, text=_vtt(speakers=speakers)))
+    mailer = FakeMailer()
+
+    await run_tick(settings=settings, feeds_file=feeds_file,
+                   db=db, mailer=mailer, dry_run=False)
+
+    assert len(seen) == 1 and "publisher words 0" in seen[0]
+    assert mock_transcribe.calls == []
+    assert mock_llm.calls[0]["transcript_text"] == "**Ana Alvarez:** cleaned words"
+    assert mailer.sent[0]["attachments"][0].content == b"**Ana Alvarez:** cleaned words"
+    assert "Summarized from the publisher's transcript" in mailer.sent[0]["body_html"]
 
 
 async def test_unusable_publisher_transcript_falls_back_to_whisper_in_the_same_tick(

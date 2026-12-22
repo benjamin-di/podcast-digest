@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import logging
 import re
+import statistics
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,10 +66,18 @@ Structure, in this exact order:
 <ul>
   <li><strong>[hh:mm:ss]</strong> — short label of what's discussed at that moment</li>
 </ul>
-5-10 entries. Use real timestamps from the transcript. Format as `[hh:mm:ss]` even if `hh` is 00.
+5-10 entries. Copy timestamps exactly as they appear in the transcript; never estimate one. Format as `[hh:mm:ss]` even if `hh` is 00.
 
 <h2>Worth listening in full?</h2>
-<p>One short paragraph: yes / no / skim, and why. Be opinionated.</p>
+<p><strong>N/10.</strong> One sentence on what hearing it adds beyond this summary.</p>
+<p><strong>Best passage:</strong> [hh:mm:ss]–[hh:mm:ss] — what happens there and why it is better heard than read.</p>
+Score the audio, not the topic, against the whole range of business and technology podcasts, and use the whole scale:
+- 1-2: a recap, market wrap or promotion with nothing first-hand.
+- 3-4: competent but familiar views; the summary is enough.
+- 5-6: a solid conversation with one passage worth hearing.
+- 7-8: first-hand experience, unusual candour or a real argument between informed people, for much of the runtime.
+- 9-10: exceptional; one you would recommend to a friend a year from now.
+Always name the single best passage (2-20 minutes, start and end copied from transcript timestamps), whatever the score.
 
 <h2>Jargon</h2>
 <ul>
@@ -188,7 +198,65 @@ def summarize(
         logger, logging.INFO, "summarize.done",
         guid=guid, chars=len(html), elapsed_s=round(time.perf_counter() - started, 1),
     )
-    return _normalize_summary_html(html)
+    return _drop_invented_highlights(_normalize_summary_html(html), inp, guid=guid)
+
+
+_STAMP_RE = re.compile(r"\[(\d{1,2}):(\d{2}):(\d{2})\]")
+_HIGHLIGHT_RE = re.compile(
+    r"\s*<li>\s*(?:<strong>)?\s*\[(\d{1,2}):(\d{2}):(\d{2})\].*?</li>", re.DOTALL | re.IGNORECASE,
+)
+_HIGHLIGHTS_SECTION_RE = re.compile(
+    r"\s*<h2>\s*Timestamped highlights\s*</h2>\s*<ul>\s*</ul>", re.IGNORECASE,
+)
+# The transcript carries a marker about every 30 s of speech, or at each turn.
+_STAMP_TOLERANCE_SECONDS = 45
+_MIN_MARKERS_TO_JUDGE = 5
+
+
+def transcript_with_stamps(inp: SummarizationInput) -> str:
+    """The transcript as the model sees it, with `[hh:mm:ss]` markers."""
+    return _format_transcript(inp.segments, inp.transcript_text)
+
+
+def stamp_checker(inp: SummarizationInput) -> Callable[[int], bool]:
+    """A test whether the transcript can back a timestamp a model gave.
+
+    How close a marker must be follows from how far apart the transcript's own
+    markers are; with next to none, only a time beyond the end of the episode is
+    provably wrong.
+    """
+    known = sorted(
+        [int(h) * 3600 + int(m) * 60 + int(s) for h, m, s in _STAMP_RE.findall(inp.transcript_text)]
+        + [int(seg.start) for seg in inp.segments]
+    )
+    tolerance: float | None = None
+    if len(known) >= _MIN_MARKERS_TO_JUDGE:
+        gaps = [b - a for a, b in zip(known, known[1:], strict=False)]
+        tolerance = max(_STAMP_TOLERANCE_SECONDS, 2 * statistics.median(gaps))
+
+    def backed(at: int) -> bool:
+        if inp.duration_seconds and at > inp.duration_seconds + _STAMP_TOLERANCE_SECONDS:
+            return False
+        return tolerance is None or min(abs(at - k) for k in known) <= tolerance
+
+    return backed
+
+
+def _drop_invented_highlights(html: str, inp: SummarizationInput, *, guid: str | None) -> str:
+    """Remove highlight entries whose timestamp the transcript cannot back: it
+    would send the reader to the wrong place, so the entry is worth less than none."""
+    backed = stamp_checker(inp)
+    entries = list(_HIGHLIGHT_RE.finditer(html))
+    wrong = [
+        e for e in entries if not backed(int(e[1]) * 3600 + int(e[2]) * 60 + int(e[3]))
+    ]
+    if not wrong:
+        return html
+    event(logger, logging.WARNING, "summarize.highlights_dropped",
+          guid=guid, dropped=len(wrong), of=len(entries))
+    for entry in reversed(wrong):
+        html = html[:entry.start()] + html[entry.end():]
+    return _HIGHLIGHTS_SECTION_RE.sub("", html)
 
 
 _H2_TAG_RE = re.compile(r"<h2(?:\s[^>]*)?>", re.IGNORECASE)
@@ -374,11 +442,14 @@ def _strip_code_fence(s: str) -> str:
 CLEANUP_SYSTEM_PROMPT = """You clean a raw, machine-generated (ASR) podcast transcript into readable Markdown.
 
 You receive ONE CHUNK of a longer transcript, with `[hh:mm:ss]` timestamps. Clean only this chunk:
-- Add speaker labels in bold at each turn (the person's real name if it's clear from context, else **Host:** / **Guest:** / **Speaker:**).
+- Add speaker labels in bold at each turn (the person's real name if it's clear from context, else **Host:** / **Guest:** / **Speaker:**). Give a person's full name at every turn, never first name only, so the labels match across chunks. If the transcript already has anonymous labels (`Speaker 1:`), they are consistent across the episode: replace each with the person's name once the introductions, the show notes or the way others address them make it clear, and keep the label otherwise.
+- Spell people, companies and products as the episode title and show notes do when the transcript only sounds like them.
 - Fix obvious ASR errors (misheard words, homophones, mangled names/tickers/numbers) using context — never invent content.
 - Add proper punctuation, capitalization, and paragraph breaks.
 - Remove filler ("um", "uh", false starts) and host ad-reads / sponsor breaks.
 - Preserve ALL substantive content. Keep a `[hh:mm:ss]` timestamp at the start of each major turn or topic shift.
+
+Later chunks come with an EPISODE OPENING block. It is context only, to tell you who is speaking: never clean it or repeat it in your output.
 
 Output ONLY the cleaned Markdown for this chunk — no preamble, no document title, no "here is…", no code fences. Return it directly as your reply text; never write it to a file or reply with a file path or status note. It will be concatenated with the other chunks."""
 
@@ -442,6 +513,10 @@ def _chunk_transcript(
 _CHUNK_FAILED_MARKER = "_[transcript cleanup unavailable for this section]_"
 
 
+# How much of the episode's start accompanies every later chunk.
+_OPENING_CHARS = 3_000
+
+
 def clean_transcript(
     inp: SummarizationInput,
     *,
@@ -480,6 +555,9 @@ def clean_transcript(
     )
     started = time.perf_counter()
 
+    # Who is talking is usually said once, in the introduction. Every later
+    # chunk gets that opening, or it could only guess at the names.
+    opening = chunks[0][:_OPENING_CHARS]
     show_notes = _clean_show_notes(inp.description)
     notes_line = f"Show notes: {show_notes}\n" if show_notes else ""
 
@@ -490,7 +568,9 @@ def clean_transcript(
         header = (
             f"Podcast: {inp.podcast_name}\nEpisode: {inp.title}\n"
             f"{notes_line}"
-            f"(transcript chunk {i} of {n})\n\n--- CHUNK ---\n\n"
+            f"(transcript chunk {i} of {n})\n\n"
+            + (f"--- EPISODE OPENING (context only) ---\n\n{opening}\n\n" if i > 1 else "")
+            + "--- CHUNK ---\n\n"
         )
         try:
             part = completer.complete(

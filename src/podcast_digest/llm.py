@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-Purpose = Literal["summarize", "clean"]
+Purpose = Literal["summarize", "clean", "insights"]
 # Returns a short problem description, or None when the reply is acceptable.
 Validator = Callable[[str], str | None]
 
@@ -160,7 +160,7 @@ _UNAVAILABLE_ERRORS = {
 # characters; far more tokens for CJK scripts). 16000 keeps a non-streaming
 # request within the SDK's HTTP timeouts. A reply cut off at the budget is
 # rejected, never used.
-MAX_OUTPUT_TOKENS: dict[str, int] = {"summarize": 16000, "clean": 16000}
+MAX_OUTPUT_TOKENS: dict[str, int] = {"summarize": 16000, "clean": 16000, "insights": 16000}
 
 # A rejected request that is about the episode (its transcript is too long for
 # the model) rather than the configuration (unknown model, unsupported option).

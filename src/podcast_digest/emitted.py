@@ -160,6 +160,14 @@ def _title_key(show: str | None, title: str | None) -> tuple[str, str]:
     return (_norm(show), _norm(title))
 
 
+def same_episode(show_a: str, guid_a: str, show_b: str, guid_b: str) -> bool:
+    """Whether two feed items are one episode, by the GUID keys described above."""
+    strong = _strong_guid_key(guid_a)
+    if strong is not None and strong == _strong_guid_key(guid_b):
+        return True
+    return guid_a == guid_b and _norm(show_a) == _norm(show_b)
+
+
 class EmittedLog:
     """Append-only, git-replicated dedup log over emitted episodes.
 

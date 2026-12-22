@@ -506,3 +506,53 @@ def test_invalid_effort_is_a_config_problem():
     with pytest.raises(SummarizerUnavailable) as ei:
         api.complete(system="s", prompt="p", purpose="summarize")
     assert ei.value.reason == "config_error"
+
+
+def test_later_cleanup_chunks_carry_the_opening_that_names_the_speakers():
+    fake = FakeCompleter(lambda *_: "ok")
+    inp = _input(segments=[
+        Segment(start=0.0, end=9.0, text="Speaker 1: Hello, I'm Ana Alvarez."),
+        *(Segment(start=10.0 * i, end=10.0 * i + 9, text="word " * 40) for i in range(1, 12)),
+    ])
+    clean_transcript(inp, completer=fake, max_chunk_chars=400)
+    prompts = {_chunk_no(c["prompt"]): c["prompt"] for c in fake.calls}
+    assert len(prompts) > 2
+    assert "EPISODE OPENING" not in prompts["1"]
+    for number, prompt in prompts.items():
+        if number != "1":
+            opening, chunk = prompt.split("--- CHUNK ---")
+            assert "I'm Ana Alvarez" in opening and "Ana Alvarez" not in chunk
+
+
+# ---- highlights ---------------------------------------------------------------
+
+
+def _highlights(*stamps: str) -> str:
+    items = "".join(f"<li><strong>[{s}]</strong> — moment</li>" for s in stamps)
+    return f"<h2>TL;DR</h2><p>x</p><h2>Timestamped highlights</h2><ul>{items}</ul>"
+
+
+_MINUTES = [f"00:{m:02d}:00" for m in range(10)]
+
+
+@pytest.mark.parametrize("source", [
+    {"transcript_text": " ".join(f"[{t}] words" for t in _MINUTES)},
+    {"segments": [Segment(start=60.0 * m, end=60.0 * m + 9, text="words") for m in range(10)]},
+])
+def test_highlights_the_transcript_cannot_back_are_removed(source):
+    def run(*stamps, **over):
+        return summarize(_input(**source, **over), completer=FakeCompleter(lambda *_: _highlights(*stamps)))
+
+    assert run("00:01:00", "00:05:40", "01:40:00") == _highlights("00:01:00", "00:05:40")
+    # Also when most, or all, of them are invented.
+    assert run("00:01:00", "01:00:00", "02:00:00", "03:00:00") == _highlights("00:01:00")
+    assert run("01:00:00", "02:00:00") == "<h2>TL;DR</h2><p>x</p>"
+
+
+def test_highlights_with_too_few_markers_are_judged_by_the_duration_only():
+    reply = _highlights("00:10:00", "00:20:00", "00:30:00")
+    for text in ("[00:00:00] all", "no markers"):
+        fake = FakeCompleter(lambda *_: reply)
+        assert summarize(_input(transcript_text=text), completer=fake) == reply
+        short = summarize(_input(transcript_text=text, duration_seconds=1200), completer=fake)
+        assert short == _highlights("00:10:00", "00:20:00")

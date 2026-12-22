@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -132,7 +133,7 @@ async def test_configurable_max_new_per_tick(tmp_path: Path):
         metas = [
             EpisodeMeta(
                 guid=f"ep-{i}", title=f"Ep {i}",
-                published_at=f"2026-11-{20 - i:02d}T00:00:00+00:00",
+                published_at=(datetime.now(UTC) - timedelta(hours=i)).isoformat(),
                 duration_seconds=900,
                 audio_url=f"https://cdn.example.com/ep{i}.mp3",
                 audio_type="audio/mpeg", description=None,
@@ -154,7 +155,7 @@ async def test_configurable_max_new_per_tick(tmp_path: Path):
         assert stats["new_episodes"] == 2
         assert db.get_episode(FEED_URL, "ep-0").status == "discovered"
         assert db.get_episode(FEED_URL, "ep-1").status == "discovered"
-        assert db.get_episode(FEED_URL, "ep-2").terminal_reason == "backlog_suppressed"
+        assert db.get_episode(FEED_URL, "ep-2").terminal_reason == "catchup_truncated"
     finally:
         db.close()
 

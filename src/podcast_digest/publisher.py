@@ -369,6 +369,24 @@ async def fetch(
 # ---------------------------------------------------------------------------
 
 
+_ANONYMOUS_SPEAKER_RE = re.compile(
+    r"^(speaker|spk|voice|host|guest|person|unknown|unidentified)?[\s_#-]*(\d+|[A-Z])?$", re.IGNORECASE,
+)
+# Share of the text that must be attributed to a named person.
+MIN_NAMED_SHARE = 0.5
+
+
+def names_speakers(pub: PublisherTranscript) -> bool:
+    """Whether the transcript says who is talking — by name, not "Speaker 1"."""
+    segments = pub.transcript.segments
+    total = sum(len(s.text) for s in segments)
+    named = sum(
+        len(s.text) for s in segments
+        if s.speaker and not _ANONYMOUS_SPEAKER_RE.match(s.speaker.strip())
+    )
+    return total > 0 and named >= total * MIN_NAMED_SHARE
+
+
 def to_whisper_json(pub: PublisherTranscript) -> str:
     """The whisper.cpp JSON shape the pipeline reads back on resume, plus the
     source, so a later tick knows the transcript came from the publisher."""

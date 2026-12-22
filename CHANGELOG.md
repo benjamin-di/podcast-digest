@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.14.1] - 2026-12-22
+
+### Fixed
+
+- Episodes of two hours or more are processed after every other show, shortest first, so one long interview no longer delays the rest of a poll.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.14.0.
+
+## [1.14.0] - 2026-12-22
+
+### Changed
+
+- The closing verdict is a score from 1 to 10 with the episode's best passage, instead of yes/no/skim.
+- Publisher transcripts that do not name their speakers get the cleanup pass, and names stay consistent across a long transcript.
+- `POST /api/episodes/recent` returns up to 200 episodes with summaries of up to 12,000 characters. `POST /api/episodes/followers` returns who wants a separate email; `all_followers` has everyone.
+
+### Added
+
+- Send every new episode after an outage. New episodes of a known feed are chosen by publish date, not only the newest per poll; `max_new_per_tick` is now a ceiling (default 10, was 1) and anything above it is logged and listed as `skipped_new` in `digest_status`. A feed seen for the first time still sends its latest episode only.
+- Star shows to get one email per episode from those only (`follow(feed, starred)` and ☆ on the Following page). Without a star nothing changes.
+- `PODCAST_DIGEST_INSIGHTS=true` (off by default) stores what speakers said about companies and which dated predictions they made. New MCP tools `company_mentions` and `predictions`, and `GET /api/companies/mentions`. `PODCAST_MENTIONS_TOKEN` is an optional second token that opens only that endpoint.
+
+### Fixed
+
+- A first poll that is interrupted neither floods nor loses episodes, and a YouTube upload whose metadata could not be fetched is tried again.
+- Highlight timestamps that are not in the transcript are removed.
+
+### Upgrade
+
+- Action required: none. Feeds that relied on the old default of one episode per poll can set `max_new_per_tick = 1`.
+- Rollback: compatible with 1.13.2. The new tables and the `starred` column are ignored by it; every follower then gets each episode again.
+
 ## [1.13.2] - 2026-12-14
 
 ### Security

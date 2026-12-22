@@ -11,17 +11,20 @@ import os
 import re
 import secrets
 import unicodedata
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
 
 import httpx
 
-from . import USER_AGENT, publisher, youtube
+from . import USER_AGENT, insights, publisher, youtube
 from .audio import cleanup as audio_cleanup
 from .audio import download as audio_download
 from .audio import probe_duration
-from .config import Feed, FeedsFile, Settings
+from .config import DEFAULT_MAX_NEW_PER_TICK, Feed, FeedsFile, Settings
 from .db import (
     SUMMARIZE_TRANSPORT_MAX_ATTEMPTS,
     WIKI_PUSH_MAX_ATTEMPTS,
@@ -37,7 +40,7 @@ from .dedupe import (
     fingerprint_transcript,
 )
 from .delivery import DeliveryHeld, Envelope, send_digest
-from .emitted import EmittedLog
+from .emitted import EmittedLog, same_episode
 from .feeds import (
     SYNTHETIC_GUID_PREFIX,
     EpisodeMeta,
@@ -58,12 +61,23 @@ from .webhook import DeliveredEpisode, WebhookClient, WebhookError
 
 logger = logging.getLogger(__name__)
 
-# How many of the newest unseen episodes a feed processes per tick; the rest
-# (older, newest-first) are recorded but pre-marked seen (never sent). At 1 this
-# means "only the latest new episode per show per tick" — and it doubles as a
-# hard back-catalog-flood guard regardless of first_run/history/restarts. Bump
-# higher only if a show regularly drops multiple episodes between polls.
-MAX_NEW_PER_TICK = 1
+# Which unseen episodes of an already-polled feed are *new* (processed) and which
+# are back catalogue (recorded as seen, never sent) is decided by publish date,
+# not by count: a show that drops three episodes between polls, or a week-long
+# outage, must not lose any. New means published after the newest episode we
+# already know of, less a grace for entries a publisher adds late or out of
+# order, and never older than CATCHUP_WINDOW (so following a show again after
+# months does not replay them all). `max_new_per_tick` stays the hard ceiling.
+CATCHUP_GRACE = timedelta(days=3)
+CATCHUP_WINDOW = timedelta(days=14)
+# A channel lists newest-first, but not strictly by date; one old upload among
+# new ones does not mean the back catalogue has begun.
+_STALE_UPLOADS_TO_STOP = 3
+
+# Local transcription of a multi-hour episode takes hours. Such an episode waits
+# until every feed has been polled and its ordinary episodes are done, so it
+# delays nobody else's.
+LONG_EPISODE_SECONDS = 2 * 3600
 
 # How many ticks to keep retrying transcript cleanup before giving up and
 # shipping the digest from the raw transcript (no/partial attachment). Cleanup
@@ -194,6 +208,7 @@ async def _run_tick_locked(
         follow_redirects=True,
         headers={"User-Agent": USER_AGENT},
     ) as client:
+        long_episodes: list[LongEpisode] = []
         for feed in feeds_file.feeds:
             if only_feed and feed.name != only_feed:
                 continue
@@ -227,6 +242,7 @@ async def _run_tick_locked(
                     webhook_since=webhook_since,
                     emitted=emitted,
                     stats=stats,
+                    long_episodes=long_episodes,
                 )
                 stats["new_episodes"] += new
                 stats["emailed"] += emailed
@@ -241,6 +257,20 @@ async def _run_tick_locked(
                         url=db.get_feed_rss_url(feed.name) or feed.rss_url or feed.name,
                         error=str(e)[:500],
                     )
+        for late in sorted(long_episodes, key=lambda late: late.seconds):
+            event(logger, logging.INFO, "episode.long_started",
+                  feed=late.feed.name, guid=late.guid, minutes=late.seconds // 60)
+            try:
+                emailed, failed = await late.run()
+            except Exception as e:  # noqa: BLE001
+                stats["feed_failed"] = stats.get("feed_failed", 0) + 1
+                event(logger, logging.ERROR, "feed.failed",
+                      feed=late.feed.name, exc_info=True, **err_fields(e))
+                with contextlib.suppress(Exception):
+                    db.mark_feed_polled(late.feed_url, error=str(e)[:500])
+                continue
+            stats["emailed"] += emailed
+            stats["failed"] += failed
     if "webhook_pushed" in stats:
         logger.info(
             "tick.webhook pushed=%d failed=%d",
@@ -248,7 +278,20 @@ async def _run_tick_locked(
         )
     if not dry_run:
         _backfill_search_index(db)
+        if settings.PODCAST_DIGEST_INSIGHTS and not stats["summarize_failed"]:
+            await insights.sweep(db, completer=build_completer(settings), load=_insights_input)
     return stats
+
+
+@dataclass(frozen=True)
+class LongEpisode:
+    """An episode put off to the end of the tick, and how to advance it then."""
+
+    feed: Feed
+    feed_url: str
+    guid: str
+    seconds: int
+    run: Callable[[], Awaitable[tuple[int, int]]]
 
 
 async def _process_feed(
@@ -256,7 +299,7 @@ async def _process_feed(
     feed: Feed,
     recipient: str,
     min_minutes: int,
-    max_new_per_tick: int = MAX_NEW_PER_TICK,
+    max_new_per_tick: int = DEFAULT_MAX_NEW_PER_TICK,
     settings: Settings,
     db: Database,
     mailer: Mailer | None,
@@ -266,6 +309,7 @@ async def _process_feed(
     webhook_since: str | None = None,
     emitted: EmittedLog | None = None,
     stats: dict | None = None,
+    long_episodes: list[LongEpisode] | None = None,
 ) -> tuple[int, int, int]:
     emitted = emitted or EmittedLog(None)
     try:
@@ -302,6 +346,7 @@ async def _process_feed(
             dry_run=dry_run,
             emitted=emitted,
             stats=stats,
+            long_episodes=long_episodes,
         )
         if webhook is not None and feed.webhook and not dry_run and stats is not None:
             await _sweep_webhook_pushes(
@@ -310,9 +355,8 @@ async def _process_feed(
             )
         db.mark_feed_polled(identity_url, error=str(discovery_error)[:500])
         return 0, emailed_count, failed_count
-    first_run = db.upsert_feed(
-        url=identity_url, name=feed.name, itunes_collection_id=itunes_id,
-    )
+    first_run = db.is_first_sight(identity_url)
+    db.upsert_feed(url=identity_url, name=feed.name, itunes_collection_id=itunes_id)
     rss_url = identity_url  # PK in the feeds/episodes tables for this feed
     episodes = _dedupe_discovered_episodes(episodes, feed_name=feed.name)
     for meta in episodes:
@@ -358,20 +402,30 @@ async def _process_feed(
                 title=episode.title,
             )
             continue
+        # Another feed's copy of this episode is waiting for the end of the tick.
+        # It is as good as sent, so it must not take up a place among this feed's
+        # new episodes. Left unrecorded: the next poll sees how it went.
+        if emitted.enabled and any(
+            same_episode(late.feed.display_show, late.guid, feed.display_show, episode.guid)
+            for late in long_episodes or ()
+        ):
+            continue
         new_episodes.append(episode)
 
-    # Record every unseen episode, but only ever *process* the newest few; the
-    # rest are pre-marked 'emailed' (seen, never sent). `new_episodes` is
-    # newest-first. The cap is the hard guard against back-catalog floods:
-    #   - first sight of a feed → process only the latest (cap 1), suppress the
-    #     whole archive;
-    #   - steady state → allow a small catch-up;
-    #   - and even if `first_run` is wrong (old data / version skew / a restart
-    #     mid-first-run left the archive unseen with last_polled_at set), the cap
-    #     still bounds it — no unbounded flood.
-    cap = 1 if first_run else max_new_per_tick
-    to_process = new_episodes[:cap]
-    to_suppress = new_episodes[cap:]
+    # Record every unseen episode, but only *process* the genuinely new ones; the
+    # back catalogue is pre-marked 'emailed' (seen, never sent). On first sight
+    # of a feed that is the latest episode alone. Afterwards publish dates decide
+    # (see _select_new_episodes), under a hard ceiling that still bounds a flood
+    # if a feed re-dates its archive.
+    truncated: list[EpisodeMeta] = []
+    if first_run:
+        to_process = new_episodes[:1]
+    else:
+        to_process, truncated = _select_new_episodes(
+            new_episodes, cutoff=_catchup_cutoff(db, rss_url), ceiling=max_new_per_tick,
+        )
+    accounted = {id(e) for e in (*to_process, *truncated)}
+    to_suppress = [e for e in new_episodes if id(e) not in accounted]
 
     # Insert every unseen episode AND pre-suppress the beyond-cap back-catalog in
     # a SINGLE transaction. Otherwise a crash (SIGKILL/OOM/power-loss) between the two autocommit loops leaves the whole
@@ -393,6 +447,19 @@ async def _process_feed(
                     feed_url=rss_url, guid=meta.guid,
                     status="emailed", terminal_reason="backlog_suppressed",
                 )
+            for meta in truncated:
+                db.set_status(
+                    feed_url=rss_url, guid=meta.guid,
+                    status="emailed", terminal_reason="catchup_truncated",
+                )
+    db.release_catchup(rss_url)
+    if truncated:
+        # New episodes nobody will receive: never silent (digest_status lists them).
+        event(
+            logger, logging.ERROR, "feed.catchup_truncated",
+            feed=feed.name, processing=len(to_process), skipped=len(truncated),
+            ceiling=max_new_per_tick, titles=[m.title for m in truncated][:10],
+        )
     if to_suppress:
         logger.info(
             "feed.backlog_suppressed name=%r first_run=%s processing=%d suppressed=%d",
@@ -415,6 +482,7 @@ async def _process_feed(
         dry_run=dry_run,
         emitted=emitted,
         stats=stats,
+        long_episodes=long_episodes,
     )
 
     # Non-fatal post-email step: push emailed episodes to the delivery webhook.
@@ -447,11 +515,36 @@ async def _resume_pending_episodes(
     dry_run: bool,
     emitted: EmittedLog,
     stats: dict | None,
+    long_episodes: list[LongEpisode] | None = None,
+    only_guid: str | None = None,
 ) -> tuple[int, int]:
-    """Advance persisted work independently of the current discovery result."""
+    """Advance persisted work independently of the current discovery result.
+
+    With `long_episodes`, very long untranscribed episodes are added to it instead
+    of being processed; the caller runs them once every feed has had its turn.
+    """
     emailed_count = 0
     failed_count = 0
     for ep in db.episodes_in_progress(rss_url):
+        if only_guid is not None and ep.guid != only_guid:
+            continue
+        if (
+            long_episodes is not None
+            and (ep.duration_seconds or 0) >= LONG_EPISODE_SECONDS
+            and stage_lt(ep.status, "transcribed")
+        ):
+            long_episodes.append(LongEpisode(
+                feed=feed, feed_url=rss_url, guid=ep.guid, seconds=ep.duration_seconds or 0,
+                run=partial(
+                    _resume_pending_episodes,
+                    episodes=[m for m in episodes if m.guid == ep.guid],
+                    rss_url=rss_url, feed=feed, recipient=recipient,
+                    min_minutes=min_minutes, settings=settings, db=db, mailer=mailer,
+                    client=client, dry_run=dry_run, emitted=emitted, stats=stats,
+                    only_guid=ep.guid,
+                ),
+            ))
+            continue
         # If another instance already emailed this (per the shared delivery log),
         # suppress it — mark emailed without sending — so a stale in-progress row
         # from this instance's own DB (e.g. an old checkpoint) can't duplicate.
@@ -556,6 +649,56 @@ def _known_feed_identity(feed: Feed, db: Database) -> str | None:
     return db.get_unique_feed_url(feed.name)
 
 
+def _parse_published(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _catchup_cutoff(db: Database, feed_url: str) -> datetime:
+    """Publish date from which an unseen episode of a known feed counts as new.
+
+    Anchored on the newest episode we know of rather than on the last poll:
+    `last_polled_at` also advances on failed polls, so it cannot tell how long a
+    feed was really unavailable.
+    """
+    now = datetime.now(UTC)
+    floor = now - CATCHUP_WINDOW
+    known = [
+        when for value in db.published_dates(feed_url)
+        # Not the future: a bogus date must not hide every real episode after it.
+        if (when := _parse_published(value)) is not None and floor <= when <= now
+    ]
+    cutoff = max(known) - CATCHUP_GRACE if known else floor
+    # Uploads left over from an earlier poll are judged by that poll's cutoff:
+    # the newer ones sent meanwhile must not turn them into back catalogue.
+    held = _parse_published(db.catchup_hold(feed_url))
+    return max(floor, min(cutoff, held) if held is not None else cutoff)
+
+
+def _select_new_episodes(
+    unseen: list[EpisodeMeta], *, cutoff: datetime, ceiling: int,
+) -> tuple[list[EpisodeMeta], list[EpisodeMeta]]:
+    """Split unseen episodes (newest-first) into (process, new-but-over-ceiling).
+
+    Whatever is in neither list is back catalogue. The newest unseen episode is
+    always processed, whatever its date, so feeds with missing or stale dates
+    keep working. An undated entry listed ahead of a new one is new too (a
+    YouTube upload whose metadata fetch failed).
+    """
+    dates = [_parse_published(e.published_at) for e in unseen]
+    last_new = max((i for i, d in enumerate(dates) if d is not None and d >= cutoff), default=-1)
+    new = [
+        e for e, d in zip(unseen[:last_new + 1], dates, strict=False)
+        if d is None or d >= cutoff
+    ] or unseen[:1]
+    return new[:ceiling], new[ceiling:]
+
+
 def _dedupe_discovered_episodes(
     episodes: list[EpisodeMeta], *, feed_name: str,
 ) -> list[EpisodeMeta]:
@@ -583,8 +726,10 @@ async def _enrich_new_youtube(
     feed_url: str,
     db: Database,
     cookies: str | None,
-    limit: int = MAX_NEW_PER_TICK,
+    limit: int = 1,
     min_minutes: int = 0,
+    cutoff: datetime | None = None,
+    deferred: list[str] | None = None,
 ) -> list[EpisodeMeta]:
     """Replace flat-enumeration metadata with authoritative metadata for the
     newest *unseen* uploads.
@@ -597,8 +742,15 @@ async def _enrich_new_youtube(
     shown). Failed durationless/live candidates and enriched uploads shorter
     than ``min_minutes`` are dropped without consuming that selection budget;
     other per-video failures degrade to flat metadata.
+
+    With a ``cutoff`` (a channel already known) every new upload is wanted, so
+    enrichment runs until it is clearly past the cutoff, and an upload whose
+    metadata cannot be fetched is left out of this tick and named in ``deferred``:
+    nothing is recorded, so the next one sees it again instead of filing it under
+    the back catalogue.
     """
     selected = 0
+    stale = 0  # uploads in a row older than the cutoff
     out: list[EpisodeMeta] = []
     for meta in episodes:  # newest-first
         # Spend the budget on candidates that can actually occupy a processing
@@ -618,6 +770,11 @@ async def _enrich_new_youtube(
                     continue
                 out.append(enriched)
                 selected += 1
+                published = _parse_published(enriched.published_at)
+                if cutoff is not None and published is not None:
+                    stale = stale + 1 if published < cutoff else 0
+                    if stale == _STALE_UPLOADS_TO_STOP:
+                        selected = limit
                 continue
             except youtube.FeedError as e:
                 if meta.duration_seconds is None:
@@ -637,6 +794,14 @@ async def _enrich_new_youtube(
                         meta.guid, e,
                     )
                     continue
+                if cutoff is not None:
+                    logger.warning(
+                        "youtube.enrich_deferred guid=%s err=%s — retrying next tick",
+                        meta.guid, e,
+                    )
+                    if deferred is not None:
+                        deferred.append(meta.guid)
+                    continue
                 logger.warning(
                     "youtube.enrich_failed guid=%s err=%s — using flat metadata",
                     meta.guid, e,
@@ -650,7 +815,7 @@ async def _discover_episodes(
     *,
     feed: Feed,
     min_minutes: int,
-    max_new_per_tick: int = MAX_NEW_PER_TICK,
+    max_new_per_tick: int = DEFAULT_MAX_NEW_PER_TICK,
     settings: Settings,
     db: Database,
     client: httpx.AsyncClient,
@@ -729,10 +894,16 @@ async def _discover_episodes(
                 ep for ep in episodes
                 if ep.duration_seconds is None or ep.duration_seconds >= min_minutes * 60
             ]
+        cutoff = None if db.is_first_sight(feed_url) else _catchup_cutoff(db, feed_url)
+        deferred: list[str] = []
         episodes = await _enrich_new_youtube(
             episodes, feed_url=feed_url, db=db, cookies=cookies,
-            limit=max_new_per_tick, min_minutes=min_minutes,
+            # The per-tick ceiling applies later, so an overflow is reported.
+            limit=1 if cutoff is None else len(episodes),
+            min_minutes=min_minutes, cutoff=cutoff, deferred=deferred,
         )
+        if cutoff is not None and (deferred or db.catchup_hold(feed_url) is not None):
+            db.hold_catchup(feed_url, cutoff.isoformat(), still_open=bool(deferred))
         return feed_url, None, episodes
 
     # Podcast RSS (the original path). For a `search` feed, the cached resolved
@@ -929,9 +1100,14 @@ async def _advance_episode(
             json_path = transcript_dir / f"{safe_guid}.json"
             _atomic_write_text(txt_path, pub.transcript.text)
             _atomic_write_text(json_path, publisher.to_whisper_json(pub))
-            if settings.PODCAST_DIGEST_ATTACH_TRANSCRIPT == "cleaned":
-                # Already punctuated and usually speaker-labelled: attach it
-                # as readable Markdown instead of spending an LLM cleanup.
+            if (
+                settings.PODCAST_DIGEST_ATTACH_TRANSCRIPT == "cleaned"
+                and publisher.names_speakers(pub)
+            ):
+                # Punctuated and naming who talks: attach it as readable
+                # Markdown instead of spending an LLM cleanup. Publishers' own
+                # machine transcripts ("Speaker 1", or no speakers at all) get
+                # the cleanup pass like local ones.
                 _atomic_write_text(
                     txt_path.with_suffix(".clean.md"),
                     publisher.to_markdown(pub, title=ep.title, show=feed.display_show),
@@ -1463,6 +1639,27 @@ def _index_episode_for_search(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("search.index_failed guid=%r err=%s", guid, exc)
+
+
+def _insights_input(ep: EpisodeRow, show: str) -> SummarizationInput | None:
+    """The transcript of a delivered episode: cleaned if there is one, else raw."""
+    if not ep.transcript_path:
+        return None
+    path = Path(ep.transcript_path)
+    cleaned = path.with_suffix(".clean.md")
+    if _is_nonempty_file(cleaned):
+        transcript = Transcript(text=cleaned.read_text(encoding="utf-8"), segments=[])
+    elif ep.segments_path and _is_nonempty_file(Path(ep.segments_path)):
+        transcript = load_whisper_json(Path(ep.segments_path), fallback_text_path=path)
+    elif _is_nonempty_file(path):
+        transcript = Transcript(text=path.read_text(encoding="utf-8"), segments=[])
+    else:
+        return None
+    return SummarizationInput(
+        podcast_name=show, title=ep.title, published_at=ep.published_at or ep.emailed_at or "",
+        duration_seconds=ep.duration_seconds, description=None,
+        transcript_text=transcript.text, segments=transcript.segments,
+    )
 
 
 def _backfill_search_index(db: Database) -> None:

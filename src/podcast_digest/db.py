@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -26,7 +27,13 @@ from .dedupe import ContentCandidate, TranscriptFingerprint
 from .identity import BuildIdentity
 from .sanitize import sanitize_summary_html
 
+if TYPE_CHECKING:
+    from .insights import Insights
+
 logger = logging.getLogger(__name__)
+
+# How often to try extracting an episode's insights before leaving it out.
+INSIGHTS_MAX_ATTEMPTS = 3
 
 # Forward order of status values. Lower index = earlier stage.
 STAGES = ("discovered", "downloaded", "transcribed", "summarized", "emailed")
@@ -162,6 +169,49 @@ CREATE TABLE IF NOT EXISTS digest_deliveries (
     FOREIGN KEY (feed_url, guid) REFERENCES episodes(feed_url, guid)
         ON UPDATE CASCADE ON DELETE RESTRICT
 );
+
+-- What an episode said about companies, and the dated predictions made in it
+-- (insights.py). Written after delivery; `episode_insights` says which episodes
+-- are done, also when nothing was found.
+CREATE TABLE IF NOT EXISTS episode_insights (
+    feed_url TEXT NOT NULL,
+    guid TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    extracted_at TEXT,
+    PRIMARY KEY (feed_url, guid),
+    FOREIGN KEY (feed_url, guid) REFERENCES episodes(feed_url, guid)
+        ON UPDATE CASCADE ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS company_mentions (
+    feed_url TEXT NOT NULL,
+    guid TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    stance TEXT NOT NULL,
+    point TEXT NOT NULL,
+    speaker TEXT NOT NULL,
+    at_seconds INTEGER,
+    PRIMARY KEY (feed_url, guid, position),
+    FOREIGN KEY (feed_url, guid) REFERENCES episode_insights(feed_url, guid)
+        ON UPDATE CASCADE ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS predictions (
+    feed_url TEXT NOT NULL,
+    guid TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    claim TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    speaker TEXT NOT NULL,
+    by_date TEXT NOT NULL,
+    hedge TEXT NOT NULL,
+    at_seconds INTEGER,
+    PRIMARY KEY (feed_url, guid, position),
+    FOREIGN KEY (feed_url, guid) REFERENCES episode_insights(feed_url, guid)
+        ON UPDATE CASCADE ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_episode_insights_extracted
+    ON episode_insights(extracted_at);
 
 -- Small key/value store for instance-level state (e.g. when the delivery
 -- webhook was switched on).
@@ -453,6 +503,56 @@ class Database:
         )
         row = cur.fetchone()
         return bool(row["is_first"]) if row else False
+
+    def is_first_sight(self, url: str) -> bool:
+        """Whether this feed's back catalogue has not been recorded yet.
+
+        Decided by the recorded episodes, which are written in one transaction,
+        not by `last_polled_at`: that also advances when the first poll fails,
+        and does not when the process dies right after recording. A feed that was
+        polled fine but had nothing to offer is no longer new.
+        """
+        row = self._conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM episodes WHERE feed_url=:url) AS recorded, "
+            "EXISTS(SELECT 1 FROM feeds WHERE url=:url AND last_polled_at IS NOT NULL "
+            "       AND last_error IS NULL) AS polled",
+            {"url": url},
+        ).fetchone()
+        return not (row["recorded"] or row["polled"])
+
+    # While some of a feed's new uploads could not be looked at, the catch-up
+    # cutoff of that poll is held: newer uploads sent meanwhile must not turn the
+    # others into back catalogue. `open` until a poll could look at all of them;
+    # released once that poll has recorded its episodes.
+
+    def catchup_hold(self, feed_url: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key=?", (f"catchup_hold:{feed_url}",),
+        ).fetchone()
+        return str(json.loads(row["value"])["cutoff"]) if row else None
+
+    def hold_catchup(self, feed_url: str, cutoff: str, *, still_open: bool) -> None:
+        self._conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (f"catchup_hold:{feed_url}", json.dumps({"cutoff": cutoff, "open": still_open})),
+        )
+
+    def release_catchup(self, feed_url: str) -> None:
+        self._conn.execute(
+            "DELETE FROM meta WHERE key=? AND NOT json_extract(value, '$.open')",
+            (f"catchup_hold:{feed_url}",),
+        )
+
+    def published_dates(self, feed_url: str) -> list[str]:
+        """The publish dates of every recorded episode of a feed."""
+        return [
+            r["published_at"] for r in self._conn.execute(
+                "SELECT DISTINCT published_at FROM episodes "
+                "WHERE feed_url=? AND published_at IS NOT NULL AND published_at != ''",
+                (feed_url,),
+            )
+        ]
 
     def mark_feed_polled(self, url: str, *, error: str | None = None) -> None:
         self._conn.execute(
@@ -1108,6 +1208,57 @@ class Database:
             """
         ).fetchall()
         return [(EpisodeRow.from_row(r), str(r["show_name"])) for r in rows]
+
+    # ---- insights --------------------------------------------------------
+
+    def episodes_without_insights(self, *, since: str, limit: int) -> list[tuple[EpisodeRow, str]]:
+        """Delivered episodes whose insights are still to be extracted, newest
+        first, each with its show's name."""
+        rows = self._conn.execute(
+            """
+            SELECT e.*, COALESCE(f.name, e.feed_url) AS show_name
+            FROM episodes e
+            LEFT JOIN feeds f ON f.url = e.feed_url
+            LEFT JOIN episode_insights i ON i.feed_url = e.feed_url AND i.guid = e.guid
+            WHERE e.status = 'emailed' AND e.terminal_reason = 'sent' AND e.emailed_at >= ?
+              AND e.transcript_path IS NOT NULL
+              AND i.extracted_at IS NULL AND COALESCE(i.attempts, 0) < ?
+            ORDER BY e.emailed_at DESC
+            LIMIT ?
+            """,
+            (since, INSIGHTS_MAX_ATTEMPTS, limit),
+        ).fetchall()
+        return [(EpisodeRow.from_row(r), str(r["show_name"])) for r in rows]
+
+    def bump_insights_attempt(self, feed_url: str, guid: str) -> None:
+        self._conn.execute(
+            "INSERT INTO episode_insights (feed_url, guid, attempts) VALUES (?, ?, 1) "
+            "ON CONFLICT(feed_url, guid) DO UPDATE SET attempts = attempts + 1",
+            (feed_url, guid),
+        )
+
+    def store_insights(self, feed_url: str, guid: str, insights: Insights) -> None:
+        """Record an episode's insights, replacing earlier ones."""
+        with self.tx():
+            self._conn.execute(
+                "INSERT INTO episode_insights (feed_url, guid, extracted_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(feed_url, guid) DO UPDATE SET extracted_at = excluded.extracted_at",
+                (feed_url, guid, datetime.now(UTC).isoformat(timespec="microseconds")),
+            )
+            for table in ("company_mentions", "predictions"):
+                self._conn.execute(
+                    f"DELETE FROM {table} WHERE feed_url=? AND guid=?", (feed_url, guid),
+                )
+            self._conn.executemany(
+                "INSERT INTO company_mentions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(feed_url, guid, i, c.name, c.ticker, c.stance, c.point, c.speaker, c.at_seconds)
+                 for i, c in enumerate(insights.companies)],
+            )
+            self._conn.executemany(
+                "INSERT INTO predictions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(feed_url, guid, i, p.claim, p.subject, p.speaker, p.by, p.hedge, p.at_seconds)
+                 for i, p in enumerate(insights.predictions)],
+            )
 
     def rekey_feed(self, old_url: str, new_url: str) -> int:
         """Migrate a feed's identity from one URL PK to another, atomically.

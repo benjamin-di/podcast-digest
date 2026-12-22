@@ -23,6 +23,8 @@ def test_tool_annotations(monkeypatch, tmp_path):
         "digest_status",
         "search_transcripts",
         "get_episode",
+        "company_mentions",
+        "predictions",
     }
     assert all(t.annotations is not None for t in tools.values())
     assert all(t.annotations.title for t in tools.values())

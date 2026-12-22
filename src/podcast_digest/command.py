@@ -204,7 +204,7 @@ def _is_terminal(exc: Exception) -> bool:
 
 # How much NDJSON a JSON-protocol runner may return per purpose (its
 # stdout_tail_limit): a cleaned chunk is far longer than a summary.
-_STDOUT_TAIL_LIMIT = {"summarize": 64_000, "clean": 200_000}
+_STDOUT_TAIL_LIMIT = {"summarize": 64_000, "clean": 200_000, "insights": 64_000}
 
 
 def _request(cfg: CommandConfig, *, system: str, prompt: str, purpose: Purpose) -> str:
@@ -221,7 +221,7 @@ def _request(cfg: CommandConfig, *, system: str, prompt: str, purpose: Purpose) 
         # The working directory is irrelevant to the work but must exist where
         # the runner starts its CLI; "/tmp" always exists.
         "cwd": "/tmp",
-        "source": "podcast-digest" if purpose == "summarize" else "podcast-digest-clean",
+        "source": "podcast-digest" if purpose == "summarize" else f"podcast-digest-{purpose}",
         "timeout_seconds": cfg.timeout_seconds,
         "stdout_tail_limit": _STDOUT_TAIL_LIMIT[purpose],
     }

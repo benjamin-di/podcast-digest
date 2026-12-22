@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "version": "1.13.2",
+  "version": "1.14.1",
   "state": {
     "change": "none",
-    "from": null,
-    "to": null
+    "from": "1.14-insights-stars",
+    "to": "1.14-insights-stars"
   },
   "configuration": {
     "change": "none",

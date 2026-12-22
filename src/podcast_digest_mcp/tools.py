@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -541,8 +542,18 @@ def register(
             str,
             Field(description="Feed ID or exact show name from subscription_list to follow for your briefs."),
         ],
+        starred: Annotated[
+            bool | None,
+            Field(description=(
+                "true to star the show, false to unstar it; omit to leave stars alone. "
+                "With no starred shows you get one email per episode of every followed show; "
+                "once any show is starred, only starred shows send one."
+            )),
+        ] = None,
     ) -> dict[str, Any]:
-        """Follow an existing show from the shared library so its episodes are included in your briefs."""
+        """Follow an existing show from the shared library so its episodes are included in your briefs.
+
+        Also stars or unstars it: starred shows are the ones that send an email per episode."""
         if follow_store is None:
             raise ToolError("per-user follows are not enabled on this server")
         person_id = _caller_person()
@@ -570,9 +581,16 @@ def register(
             is_oneoff=entry.is_oneoff,
             feed_url=oneoff_url,
         )
+        if starred is not None and not entry.is_oneoff:
+            await asyncio.to_thread(
+                follow_store.set_starred, person_id, entry.effective_id, starred
+            )
+        starred_ids = await asyncio.to_thread(follow_store.starred_ids, person_id)
         return {
             "followed": True,
             "newly_followed": newly_added,
+            "starred": entry.effective_id in starred_ids,
+            "starred_count": len(starred_ids),
             "feed_id": entry.effective_id,
             "name": entry.name,
             "person_id": person_id,
@@ -662,6 +680,11 @@ def register(
             if follow_store is not None
             else set()
         )
+        starred_ids = (
+            await asyncio.to_thread(follow_store.starred_ids, person_id)
+            if follow_store is not None
+            else set()
+        )
         counts_map = (
             await asyncio.to_thread(follow_store.follower_counts)
             if follow_store is not None
@@ -697,6 +720,7 @@ def register(
                 "min_minutes": f.min_minutes if f.min_minutes is not None else doc.min_minutes,
                 "language": f.language,
                 "following": is_following,
+                "starred": fid in starred_ids,
                 "follower_count": fcount,
                 "paused": bool(follow_store is not None and feed_type == "subscription" and fcount == 0),
                 "last_episode_at": health.get("last_episode_at"),
@@ -756,6 +780,59 @@ def register(
         """
         return await asyncio.to_thread(
             archive.search_transcripts, data_dir, query=query, feed=feed, limit=limit,
+        )
+
+    # -- company_mentions / predictions -------------------------------------
+
+    @mcp.tool(
+        annotations={
+            "title": "What podcasts said about a company",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    )
+    async def company_mentions(
+        company: Annotated[str | None, Field(description="Ticker (NVDA) or part of the company's name. Omit for all companies.")] = None,
+        days: Annotated[int, Field(ge=1, le=365, description="Only episodes published in the last N days.")] = 30,
+        limit: Annotated[int, Field(ge=1, le=100, description="Maximum mentions to return.")] = 20,
+    ) -> dict[str, Any]:
+        """What podcast speakers said about a company: the point, their stance, who said it, and a link to the moment.
+
+        Statements are extracted by a model from transcripts; quote them as the speaker's view, not as fact.
+        """
+        since = (datetime.now(UTC) - timedelta(days=days)).date().isoformat()
+        return await asyncio.to_thread(
+            archive.company_mentions, data_dir, company=company, published_since=since, limit=limit,
+        )
+
+    @mcp.tool(
+        annotations={
+            "title": "Podcast predictions",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    )
+    async def predictions(
+        query: Annotated[str | None, Field(description="Words that must all appear in the claim, its subject or the speaker's name.")] = None,
+        due_before: Annotated[str | None, Field(
+            pattern=r"^\d{4}-\d{2}-\d{2}$",
+            description="YYYY-MM-DD: only calls whose stated horizon ends by this date, soonest first. Use today's date to find calls that can be checked now.",
+        )] = None,
+        days: Annotated[int, Field(ge=1, le=1825, description="Only episodes published in the last N days.")] = 365,
+        limit: Annotated[int, Field(ge=1, le=100, description="Maximum predictions to return.")] = 20,
+    ) -> dict[str, Any]:
+        """Checkable calls podcast speakers made about the future, with horizon, hedge, speaker and a link to the moment.
+
+        Whether a call came true is not recorded; check it against current data.
+        """
+        since = (datetime.now(UTC) - timedelta(days=days)).date().isoformat()
+        return await asyncio.to_thread(
+            archive.predictions, data_dir, query=query, due_before=due_before,
+            published_since=since, limit=limit,
         )
 
     # -- get_episode ------------------------------------------------------

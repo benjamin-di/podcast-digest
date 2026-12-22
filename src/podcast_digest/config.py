@@ -31,6 +31,9 @@ def compute_stable_feed_id(source_kind: str, source_value: str) -> str:
     return f"f-{digest}"
 
 
+DEFAULT_MAX_NEW_PER_TICK = 10
+
+
 class Feed(BaseModel):
     """One subscription — a podcast RSS feed, a YouTube channel, or a single
     YouTube/audio episode.
@@ -96,9 +99,9 @@ class Feed(BaseModel):
     # usable. Set `publisher_transcripts = false` for a feed whose transcripts
     # are poor; PODCAST_DIGEST_PUBLISHER_TRANSCRIPTS switches it off globally.
     publisher_transcripts: bool = True
-    # Maximum unseen episodes to process per steady-state tick for this feed.
-    # `None` inherits FeedsFile.max_new_per_tick (default 1). First sight of a
-    # feed still caps at 1 to prevent back-catalog floods.
+    # Hard ceiling on new episodes to process per steady-state tick for this
+    # feed. `None` inherits FeedsFile.max_new_per_tick. First sight of a feed
+    # still sends only the latest one, to prevent back-catalog floods.
     max_new_per_tick: int | None = Field(default=None, ge=1)
 
     @field_validator(
@@ -201,8 +204,10 @@ class FeedsFile(BaseModel):
     # set its own `min_minutes`. A per-feed value (including an explicit 0)
     # overrides this. Default 0 = no floor unless configured.
     min_minutes: int = Field(default=0, ge=0)
-    # Default cap on unseen episodes processed per feed per steady-state tick.
-    max_new_per_tick: int = Field(default=1, ge=1)
+    # Default ceiling on new episodes processed per feed per steady-state tick.
+    # Which unseen episodes are new is decided by publish date (see
+    # pipeline._select_new_episodes); this only bounds a feed gone wild.
+    max_new_per_tick: int = Field(default=DEFAULT_MAX_NEW_PER_TICK, ge=1)
     feeds: list[Feed] = Field(default_factory=list)
 
     @field_validator("recipient")
@@ -290,6 +295,11 @@ class Settings(BaseSettings):
     #               (speaker labels, punctuation, ASR fixes, ad-reads removed),
     #               summarize from it, and attach the .md.
     PODCAST_DIGEST_ATTACH_TRANSCRIPT: Literal["none", "raw", "cleaned"] = "none"
+
+    # After delivery, extract what each episode said about companies and which
+    # dated predictions were made, for the MCP server's company_mentions and
+    # predictions tools. One more LLM call per episode; off by default.
+    PODCAST_DIGEST_INSIGHTS: bool = False
 
     # --- Mail -------------------------------------------------------------
     # "smtp" (any mail server) or "graph" (Microsoft 365 via the Graph API with

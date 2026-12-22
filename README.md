@@ -21,7 +21,9 @@ optionally a cleaned-up transcript attached.
   server (Ollama, LM Studio, vLLM), or any command-line tool (`claude -p`,
   `llm`, …), locally or on another machine over SSH.
 - **Email:** any SMTP server, or Microsoft 365 via the Graph API.
-- **No duplicates, no floods:** a new feed sends only its latest episode; the
+- **No duplicates, no floods, no gaps:** a new feed sends only its latest
+  episode; afterwards everything published since is sent, also after an outage
+  of up to two weeks (at most `max_new_per_tick` per show and poll); the
   same programme published under several feeds (or re-uploaded) is recognised by
   its transcript and sent once; every stage is resumable, so a crash or an
   outage never re-sends or skips an episode.
@@ -63,7 +65,7 @@ The shows, addresses and IDs below are placeholders; put your own in.
 recipient = "you@example.com"   # comma-separated for several
 poll_seconds = 21600            # between polls (default 6 h)
 min_minutes = 5                 # skip anything shorter (teasers, promos)
-max_new_per_tick = 1            # steady-state cap per feed per tick (first run stays 1)
+max_new_per_tick = 10           # ceiling on new episodes per feed per poll (first run sends 1)
 
 [[feeds]]
 name = "Market Hours"
@@ -211,6 +213,19 @@ as HTML, so the prompt must ask for an HTML fragment using only `h2`, `h3`, `p`,
 user message carries the show, title, date, duration, show notes and the
 transcript with `[hh:mm:ss]` markers.
 
+The built-in prompts close with a score from 1 to 10 for what hearing the
+episode adds beyond its summary, and its single best passage.
+
+### Company views and predictions
+
+`PODCAST_DIGEST_INSIGHTS=true` (default `false`) makes one more LLM call per
+delivered episode and stores what was said about companies and which checkable
+predictions were made: who said it, their stance or hedge, the horizon and the
+timestamp. It runs after delivery and starts with the last 30 days. Query it
+through the MCP server, or page through `GET /api/companies/mentions?after=CURSOR`
+with the server's bearer token, or with `PODCAST_MENTIONS_TOKEN` if you set one: it
+opens only that endpoint.
+
 ### Transcript attachment
 
 `PODCAST_DIGEST_ATTACH_TRANSCRIPT`:
@@ -324,9 +339,10 @@ punctuation and speaker names along.
   that covers 60 % of it. Anything else — an error, an unknown format, a
   teaser-length text — moves on to the next link, and finally to local
   transcription in the same poll.
-- With `PODCAST_DIGEST_ATTACH_TRANSCRIPT=cleaned`, the publisher's transcript is
-  attached as Markdown with speaker turns and timestamps, without an LLM
-  cleanup pass. Every email made from one notes "Summarized from the
+- With `PODCAST_DIGEST_ATTACH_TRANSCRIPT=cleaned`, a publisher's transcript that
+  names its speakers is attached as Markdown with speaker turns and timestamps,
+  without an LLM cleanup pass; one that does not ("Speaker 1") is cleaned like a
+  local transcript. Every email made from one notes "Summarized from the
   publisher's transcript".
 - Switch it off globally with `PODCAST_DIGEST_PUBLISHER_TRANSCRIPTS=false`, or
   per feed with `publisher_transcripts = false`. The MCP `preview` tool says
@@ -346,6 +362,9 @@ itself; it writes the file and wakes the scheduler, which starts within ~15 s.
 | `process_now()` | Run a tick now |
 | `digest_status(limit?)` | Read-only pipeline status: stage counts, recent deliveries, in-progress episodes, held deliveries, and feed errors |
 | `search_transcripts(query, feed?, limit?)` | Search saved summaries and transcripts by keyword(s) or phrase (FTS5 with CJK substring fallback) |
+| `company_mentions(company?, days?, limit?)` | What speakers said about a company, with stance and a link to the moment (needs `PODCAST_DIGEST_INSIGHTS`) |
+| `predictions(query?, due_before?, days?, limit?)` | Checkable calls with their horizon and hedge; `due_before` finds those that can be checked now (needs `PODCAST_DIGEST_INSIGHTS`) |
+| `follow(feed, starred?)` / `unfollow(feed)` | Per-person follows. Star shows to get one email per episode from those only; without a star every followed show sends one |
 | `get_episode(query_or_guid, feed?, include_transcript?, max_chars?, offset?)` | Read an episode's summary and paginated transcript (`.clean.md` preferred, `.txt` fallback; optional `feed` disambiguates colliding GUIDs) |
 
 | URL | Becomes |
@@ -368,9 +387,12 @@ atomically) and shares it with the digest.
 ## How episodes are selected
 
 - A feed seen for the first time sends only its **latest** episode; the rest of
-  the archive is recorded as seen. After that, each poll processes the newest
-  unseen episode per feed and records older ones as seen — no back-catalogue
-  flood after a restart, a lost database or a long outage.
+  the archive is recorded as seen. After that, publish dates decide: every
+  episode newer than the ones already known is processed, up to two weeks back
+  and at most `max_new_per_tick` per show and poll. Older ones are recorded as
+  seen, so neither a restart, a lost database nor a long outage floods you.
+- Episodes of two hours or more are processed after all other shows, shortest
+  first, because transcribing them locally can take hours.
 - With the shared delivery log on (`PODCAST_DIGEST_EMITTED_LOG`), globally
   unique GUIDs (UUIDs, long hex IDs, URL GUIDs, namespaced platform IDs) are
   matched across all feeds before downloading, so the same episode in an

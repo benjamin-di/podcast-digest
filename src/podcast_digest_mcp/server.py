@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
     "Manage podcast and video digest subscriptions, per-user follows, and search saved summaries/transcripts. "
+    "company_mentions and predictions query what speakers said about companies and the future. "
     "Use search_podcasts or preview before ingest; follow/unfollow control your personal delivery list. "
     "ingest adds and auto-follows a show or one-shot episode; digest_status shows pipeline progress."
 )
@@ -172,10 +173,13 @@ def build_app(
     async def _health(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok"})
 
-    def _bearer_ok(request: Request) -> bool:
+    def _bearer_ok(request: Request, *also: str) -> bool:
         auth_hdr = request.headers.get("authorization", "")
         provided = auth_hdr[7:] if auth_hdr.startswith("Bearer ") else ""
-        return bool(provided) and hmac.compare_digest(provided.encode(), token.encode())
+        return bool(provided) and any(
+            hmac.compare_digest(provided.encode(), accepted.encode())
+            for accepted in (token, *also) if accepted
+        )
 
     @mcp.custom_route("/api/episodes/recent", methods=["POST"])
     async def _recent_episodes(request: Request) -> JSONResponse:
@@ -277,6 +281,7 @@ def build_app(
         url_map = await asyncio.to_thread(archive.resolve_feed_urls, data_dir, doc.feeds)
         matched_feed_id: str | None = None
         followers: set[str] = set()
+        recurring_ids: set[str] = set()  # matched shows, as opposed to one-shots
 
         canonical_req_url = archive._canonical_episode_url(feed_url) if feed_url else ""
         show_cf = show.casefold()
@@ -294,6 +299,8 @@ def build_app(
                 if feed_url in urls or (canonical_req_url and canonical_req_url in urls):
                     if matched_feed_id is None:
                         matched_feed_id = fid
+                    if not f.is_oneoff:
+                        recurring_ids.add(fid)
                     followers.update(await asyncio.to_thread(follow_store.followers_for_feed, fid))
             followers.update(await asyncio.to_thread(follow_store.followers_for_feed_url, feed_url))
             if canonical_req_url and canonical_req_url != feed_url:
@@ -317,14 +324,39 @@ def build_app(
                     fid = f.effective_id
                     if matched_feed_id is None:
                         matched_feed_id = fid
+                    recurring_ids.add(fid)
                     followers.update(await asyncio.to_thread(follow_store.followers_for_feed, fid))
 
+        # A one-shot was asked for by name, so its followers always get the email.
+        email_followers = followers
+        if recurring_ids:
+            email_followers = await asyncio.to_thread(
+                follow_store.wanting_episode_email, followers, recurring_ids
+            )
         return JSONResponse({
             "ok": True,
             "follows_enabled": True,
-            "followers": sorted(followers),
+            # Who gets a separate email: what every client has read this for.
+            "followers": sorted(email_followers),
+            "all_followers": sorted(followers),
             "matched_feed_id": matched_feed_id,
         })
+
+    @mcp.custom_route("/api/companies/mentions", methods=["GET"])
+    async def _company_mentions(request: Request) -> JSONResponse:
+        """Every company mention extracted after `after` (a previous `cursor`).
+
+        Deliberately without a company filter: a consumer that matches them to
+        somebody's holdings does so on its side and never sends them here. Such a
+        consumer gets a token of its own that opens nothing else.
+        """
+        if not _bearer_ok(request, os.environ.get("PODCAST_MENTIONS_TOKEN", "").strip()):
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        result = await asyncio.to_thread(
+            archive.company_mentions, data_dir,
+            extracted_after=request.query_params.get("after", ""), limit=5_000,
+        )
+        return JSONResponse({"ok": result["available"], **result})
 
     @mcp.custom_route("/api/follows/summary", methods=["GET"])
     async def _follows_summary(request: Request) -> JSONResponse:

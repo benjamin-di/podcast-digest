@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS user_follows (
     is_oneoff INTEGER NOT NULL DEFAULT 0,
     feed_url TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
+    starred INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (person_id, feed_id)
 );
 
@@ -81,6 +82,11 @@ class FollowStore:
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
             conn.executescript(SCHEMA)
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(user_follows)")}
+            if "starred" not in columns:
+                conn.execute(
+                    "ALTER TABLE user_follows ADD COLUMN starred INTEGER NOT NULL DEFAULT 0"
+                )
 
     def seed_initial(self, feeds: list[FeedEntry], persons: list[str]) -> bool:
         """Idempotent one-time seed of all existing recurring feeds for `persons`."""
@@ -165,6 +171,37 @@ class FollowStore:
             if removed:
                 self._export_active_feeds_locked()
             return removed
+
+    def set_starred(self, person_id: str, feed_id: str, starred: bool) -> bool:
+        """Star or unstar a followed show. Returns False if it is not followed.
+
+        Stars decide which shows send one email per episode. Someone without any
+        star gets all of them; the first star narrows that to the starred shows.
+        """
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE user_follows SET starred = ? "
+                "WHERE person_id = ? AND feed_id = ? AND is_oneoff = 0",
+                (1 if starred else 0, person_id.strip(), feed_id.strip()),
+            )
+            return cur.rowcount > 0
+
+    def starred_ids(self, person_id: str) -> set[str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT feed_id FROM user_follows WHERE person_id = ? AND starred = 1",
+                (person_id.strip(),),
+            ).fetchall()
+        return {str(r["feed_id"]) for r in rows}
+
+    def wanting_episode_email(self, followers: set[str], feed_ids: set[str]) -> set[str]:
+        """The followers who want a separate email for an episode of these feeds."""
+        wanting = set()
+        for person_id in followers:
+            starred = self.starred_ids(person_id)
+            if not starred or starred & feed_ids:
+                wanting.add(person_id)
+        return wanting
 
     def remove_feed_follows(self, feed_id: str) -> int:
         """Delete all follow records for a removed feed. Returns deleted row count."""

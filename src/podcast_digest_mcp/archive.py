@@ -586,6 +586,18 @@ def digest_status(data_dir: Path | None, *, limit: int = 10) -> dict[str, Any]:
             (MAX_ATTEMPTS, SUMMARIZE_TRANSPORT_HARD_CAP, limit),
         ).fetchall()
 
+        skipped_rows = conn.execute(
+            """
+            SELECT COALESCE(f.name, e.feed_url) AS show, e.title, e.guid, e.published_at
+            FROM episodes e
+            LEFT JOIN feeds f ON f.url = e.feed_url
+            WHERE e.terminal_reason = 'catchup_truncated'
+            ORDER BY e.created_at DESC, e.published_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
         feed_error_rows = conn.execute(
             """
             SELECT name, url, last_polled_at, last_error
@@ -628,6 +640,8 @@ def digest_status(data_dir: Path | None, *, limit: int = 10) -> dict[str, Any]:
             for r in in_progress_rows
         ],
         "held_deliveries": [dict(r) for r in held_rows],
+        # New episodes that exceeded a feed's max_new_per_tick and were never sent.
+        "skipped_new": [dict(r) for r in skipped_rows],
         "feed_errors": [dict(r) for r in feed_error_rows],
     }
 
@@ -877,6 +891,129 @@ def search_transcripts(
     }
 
 
+def _has_insights(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='predictions'"
+    ).fetchone() is not None
+
+
+_INSIGHTS_OFF = {
+    "available": False,
+    "reason": "no extracted insights yet (the engine needs PODCAST_DIGEST_INSIGHTS=true)",
+}
+_INSIGHT_EPISODE_SQL = """
+    e.title, e.guid, e.feed_url, e.published_at, e.audio_url, i.extracted_at,
+    COALESCE(f.name, e.feed_url) AS show
+"""
+_INSIGHT_JOINS_SQL = """
+    JOIN episode_insights i ON i.feed_url = x.feed_url AND i.guid = x.guid
+    JOIN episodes e ON e.feed_url = x.feed_url AND e.guid = x.guid
+    LEFT JOIN feeds f ON f.url = e.feed_url
+"""
+
+
+def _insight_source(row: sqlite3.Row) -> dict[str, Any]:
+    """Where a statement was made, with a link that starts there."""
+    url = _canonical_episode_url(str(row["audio_url"] or ""))
+    at = row["at_seconds"]
+    if at is not None and url:
+        url = f"{url}&t={at}s" if is_youtube_url(url) else f"{url.split('#', 1)[0]}#t={at}"
+    return {
+        "speaker": row["speaker"],
+        "at": None if at is None else f"{at // 3600:02d}:{at % 3600 // 60:02d}:{at % 60:02d}",
+        "show": str(row["show"]),
+        "title": str(row["title"]),
+        "guid": str(row["guid"]),
+        "published_at": row["published_at"],
+        "url": url,
+    }
+
+
+def company_mentions(
+    data_dir: Path | None, *, company: str | None = None, published_since: str | None = None,
+    extracted_after: str | None = None, limit: int = 20,
+) -> dict[str, Any]:
+    """What episodes said about companies, newest episode first.
+
+    ``company`` is a ticker or part of a name. ``extracted_after`` with the
+    returned ``cursor`` lets a consumer fetch each mention exactly once.
+    """
+    db_path = _db_path(data_dir)
+    if db_path is None:
+        return dict(_INSIGHTS_OFF)
+    where, params = ["1=1"], []
+    needle = (company or "").strip().lstrip("$")
+    if needle:
+        where.append("(x.ticker = ? COLLATE NOCASE OR x.name LIKE ? ESCAPE '\\')")
+        params += [needle, f"%{_escape_like(needle)}%"]
+    if published_since:
+        where.append("e.published_at >= ?")
+        params.append(published_since)
+    if extracted_after:
+        where.append("i.extracted_at > ?")
+        params.append(extracted_after)
+    with _open_readonly(db_path) as conn:
+        if not _has_insights(conn):
+            return dict(_INSIGHTS_OFF)
+        # Read before the rows: a later extraction then falls after the cursor.
+        cursor = conn.execute("SELECT MAX(extracted_at) FROM episode_insights").fetchone()[0]
+        rows = conn.execute(
+            f"SELECT x.*, {_INSIGHT_EPISODE_SQL} FROM company_mentions x {_INSIGHT_JOINS_SQL} "
+            f"WHERE {' AND '.join(where)} AND i.extracted_at <= ? "
+            "ORDER BY e.published_at DESC, x.position LIMIT ?",
+            (*params, cursor or "", limit),
+        ).fetchall()
+    return {
+        "available": True,
+        "cursor": cursor,
+        "count": len(rows),
+        "mentions": [
+            {"company": r["name"], "ticker": r["ticker"] or None, "stance": r["stance"],
+             "point": r["point"], **_insight_source(r), "extracted_at": r["extracted_at"]}
+            for r in rows
+        ],
+    }
+
+
+def predictions(
+    data_dir: Path | None, *, query: str | None = None, due_before: str | None = None,
+    published_since: str | None = None, limit: int = 20,
+) -> dict[str, Any]:
+    """Dated, checkable calls made in episodes. With ``due_before``: those whose
+    stated horizon ends by then, soonest first; else newest episode first."""
+    db_path = _db_path(data_dir)
+    if db_path is None:
+        return dict(_INSIGHTS_OFF)
+    where, params, order = ["1=1"], [], "e.published_at DESC, x.position"
+    for term in (query or "").split():
+        where.append("(x.claim || ' ' || x.subject || ' ' || x.speaker) LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(term)}%")
+    if published_since:
+        where.append("e.published_at >= ?")
+        params.append(published_since)
+    if due_before:
+        where.append("x.by_date != '' AND x.by_date <= ?")
+        params.append(due_before)
+        order = "x.by_date, e.published_at"
+    with _open_readonly(db_path) as conn:
+        if not _has_insights(conn):
+            return dict(_INSIGHTS_OFF)
+        rows = conn.execute(
+            f"SELECT x.*, {_INSIGHT_EPISODE_SQL} FROM predictions x {_INSIGHT_JOINS_SQL} "
+            f"WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?",
+            (*params, limit),
+        ).fetchall()
+    return {
+        "available": True,
+        "count": len(rows),
+        "predictions": [
+            {"claim": r["claim"], "subject": r["subject"], "by": r["by_date"] or None,
+             "hedge": r["hedge"] or None, **_insight_source(r)}
+            for r in rows
+        ],
+    }
+
+
 def recent_episodes_for_web(
     data_dir: Path | None,
     *,
@@ -1084,8 +1221,9 @@ def list_recent_episodes(
     if to_clean is not None and not _ISO_DATE_RE.fullmatch(to_clean):
         raise ValueError("to_date must be YYYY-MM-DD")
 
-    limit = max(1, min(int(limit), 50))
-    max_summary_chars = max(200, min(int(max_summary_chars), 8_000))
+    # Room for the catch-up after an outage: one brief must see all of it.
+    limit = max(1, min(int(limit), 200))
+    max_summary_chars = max(200, min(int(max_summary_chars), 12_000))
     show_filters = [s.strip().casefold() for s in (shows or []) if s and s.strip()]
     exact_show_filters = [s.strip().casefold() for s in (exact_shows or []) if s and s.strip()]
     terms = [t for t in re.split(r"\s+", (query or "").strip().casefold()) if t]

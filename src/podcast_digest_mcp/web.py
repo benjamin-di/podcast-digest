@@ -470,6 +470,7 @@ def create_web_app(
         is_admin: bool,
         current_tab: str = "following",
         completed_oneoff: bool = False,
+        starred: bool = False,
     ) -> str:
         fid = entry.effective_id
         source = entry.source_kind or "rss_url"
@@ -498,6 +499,18 @@ def create_web_app(
 
         actions: list[str] = []
         if follow_store is not None and not completed_oneoff:
+            if following and not entry.is_oneoff:
+                label = "Stop sending" if starred else "Send"
+                actions.append(
+                    '<form class="inline-form" method="post" action="/podcasts/star">'
+                    f'<input type="hidden" name="feed_id" value="{html.escape(fid, quote=True)}">'
+                    f'<input type="hidden" name="next_tab" value="{html.escape(current_tab, quote=True)}">'
+                    f'<input type="hidden" name="starred" value="{"0" if starred else "1"}">'
+                    f'<button type="submit" class="button quiet btn-sm star{" on" if starred else ""}" '
+                    f'aria-pressed="{"true" if starred else "false"}" '
+                    f'aria-label="Star {html.escape(entry.name, quote=True)}" '
+                    f'title="{label} an email for each episode">{"★" if starred else "☆"}</button></form>'
+                )
             if following:
                 actions.append(
                     '<form class="inline-form" method="post" action="/podcasts/unfollow" data-follow-form="1">'
@@ -674,6 +687,11 @@ def create_web_app(
             else {f.effective_id: 1 for f in doc.feeds}
         )
 
+        starred_set = (
+            await asyncio.to_thread(follow_store.starred_ids, person_id)
+            if follow_store is not None
+            else set()
+        )
         recurring = [f for f in doc.feeds if not f.is_oneoff]
         oneoffs = [f for f in doc.feeds if f.is_oneoff]
         completed_eps = (
@@ -741,6 +759,18 @@ def create_web_app(
                     'Browse <a href="/?tab=library">All library</a> or paste a URL above to follow.</p></section>'
                 )
             else:
+                if follow_store is not None:
+                    parts.append(
+                        '<p class="muted small star-hint">'
+                        + (
+                            "★ Only your starred shows send an email per episode. "
+                            "The daily brief still covers every show you follow."
+                            if starred_set
+                            else "Too many emails? Star ☆ the shows you want one email per episode from. "
+                            "The daily brief keeps covering every show you follow."
+                        )
+                        + "</p>"
+                    )
                 parts.append(_render_list_toolbar(following_feeds, health_map))
                 cards = [
                     _render_feed_card(
@@ -751,6 +781,7 @@ def create_web_app(
                         health=health_map.get(f.effective_id, {}),
                         is_admin=is_admin,
                         current_tab="following",
+                        starred=f.effective_id in starred_set,
                     )
                     for f in following_feeds
                 ]
@@ -773,6 +804,7 @@ def create_web_app(
                             health=health_map.get(f.effective_id, {}),
                             is_admin=is_admin,
                             current_tab="library",
+                            starred=f.effective_id in starred_set,
                         )
                     )
                 parts.append(f'<section id="main-feed-list" class="feed-list">{"".join(cards)}</section>')
@@ -835,6 +867,13 @@ def create_web_app(
                     parts.append("</div>")
                 else:
                     parts.append('<p class="muted small">No episodes currently in progress.</p>')
+                skipped = status_data.get("skipped_new") or []
+                if skipped:
+                    names = "; ".join(f"{s.get('show')}: {s.get('title')}" for s in skipped)
+                    parts.append(
+                        '<p class="small feed-err">New episodes skipped because too many arrived at once: '
+                        f"{html.escape(names)}</p>"
+                    )
             else:
                 parts.append('<p class="muted small">Pipeline state database is not mounted.</p>')
             parts.append("</section>")
@@ -1190,6 +1229,33 @@ def create_web_app(
             return JSONResponse({"ok": True, "following": False, "feed_id": feed_id})
         return RedirectResponse(f"/?tab={next_tab}&notice=Unfollowed+show", status_code=303)
 
+    async def post_star(request: Request) -> Response:
+        if bad := _check_origin(request):
+            return bad
+        auth_res = _require_auth(request)
+        if isinstance(auth_res, Response):
+            return auth_res
+        _ident, person_id, _is_admin, _label = auth_res
+        if follow_store is None:
+            return JSONResponse({"error": "follows not enabled"}, status_code=400)
+        form = await request.form()
+        next_tab = str(form.get("next_tab") or "following").strip().lower()
+        if next_tab not in {"following", "library"}:
+            next_tab = "following"
+        changed = await asyncio.to_thread(
+            follow_store.set_starred, person_id, str(form.get("feed_id") or ""), form.get("starred") == "1"
+        )
+        if not changed:
+            return RedirectResponse(f"/?tab={next_tab}&error=Follow+the+show+first", status_code=303)
+        count = len(await asyncio.to_thread(follow_store.starred_ids, person_id))
+        notice = (
+            f"Episode emails now come only from your {count} starred show{'s' if count != 1 else ''}"
+            if count else "No starred shows: every followed show sends an email per episode"
+        )
+        return RedirectResponse(
+            f"/?tab={next_tab}&" + urlencode({"notice": notice}), status_code=303
+        )
+
     async def post_ingest(request: Request) -> Response:
         if bad := _check_origin(request):
             return bad
@@ -1279,6 +1345,7 @@ def create_web_app(
         Route("/podcasts/episode", episode_reader, methods=["GET"]),
         Route("/podcasts/follow", post_follow, methods=["POST"]),
         Route("/podcasts/unfollow", post_unfollow, methods=["POST"]),
+        Route("/podcasts/star", post_star, methods=["POST"]),
         Route("/podcasts/ingest", post_ingest, methods=["POST"]),
         Route("/podcasts/process-now", post_process_now, methods=["POST"]),
         Route("/podcasts/admin/remove", post_admin_remove, methods=["POST"]),
