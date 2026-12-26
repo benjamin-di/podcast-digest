@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.15.1] - 2026-12-26
+
+### Fixed
+
+- Rebuild search results faster when backfilling episodes in a large library. (9dbb8b447a)
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.15.0.
+
 ## [1.15.0] - 2026-12-26
 
 ### Added

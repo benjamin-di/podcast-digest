@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from html.parser import HTMLParser
+from itertools import batched
 from pathlib import Path
 
 import httpx
@@ -31,6 +32,7 @@ from .db import (
     Database,
     DeliveryRow,
     EpisodeRow,
+    SearchDocument,
     stage_lt,
 )
 from .dedupe import (
@@ -1626,6 +1628,10 @@ async def _sweep_webhook_pushes(
             )
 
 
+def _search_summary(summary_html: str | None) -> str:
+    return _html_to_text(summary_html, include_links=False).strip() if summary_html else ""
+
+
 def _index_episode_for_search(
     db: Database,
     *,
@@ -1643,10 +1649,7 @@ def _index_episode_for_search(
             guid=guid,
             show=show,
             title=title,
-            summary_text=(
-                _html_to_text(summary_html, include_links=False).strip()
-                if summary_html else ""
-            ),
+            summary_text=_search_summary(summary_html),
             transcript_text=transcript_text,
         )
     except Exception as exc:  # noqa: BLE001
@@ -1685,16 +1688,19 @@ def _backfill_search_index(db: Database) -> None:
         return
     try:
         with db.tx():
-            for ep, show in pending:
-                _index_episode_for_search(
-                    db,
-                    feed_url=ep.feed_url,
-                    guid=ep.guid,
-                    show=show,
-                    title=ep.title,
-                    summary_html=ep.summary_html,
-                    transcript_text=_read_transcript_for_webhook(ep) or "",
-                )
+            # Bound both transcript memory and SQLite parameters (two per key).
+            for batch in batched(pending, 32):
+                docs = []
+                for ep, show in batch:
+                    transcript = _read_transcript_for_webhook(ep) or ""
+                    try:
+                        docs.append(SearchDocument(
+                            ep.feed_url, ep.guid, show, ep.title,
+                            _search_summary(ep.summary_html), transcript,
+                        ))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("search.index_failed guid=%r err=%s", ep.guid, exc)
+                db.backfill_search_batch(docs)
     except Exception as exc:  # noqa: BLE001
         logger.warning("search.backfill_tx_failed err=%s", exc)
 

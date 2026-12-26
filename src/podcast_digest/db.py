@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -313,6 +313,15 @@ class DeliveryRow:
     finalized_at: str | None
     created_at: str
     updated_at: str
+
+
+class SearchDocument(NamedTuple):
+    feed_url: str
+    guid: str
+    show: str
+    title: str
+    summary: str
+    transcript: str
 
 
 def _now() -> str:
@@ -1174,26 +1183,55 @@ class Database:
         transcript_text: str,
     ) -> None:
         """Insert or replace one episode's FTS5 document."""
-        def _write() -> None:
-            self._conn.execute(
-                "DELETE FROM episode_search WHERE feed_url=? AND guid=?",
-                (feed_url, guid),
-            )
-            self._conn.execute(
+        doc = SearchDocument(feed_url, guid, show, title, summary_text, transcript_text)
+        self._replace_search_documents([doc])
+
+    def backfill_search_batch(self, docs: list[SearchDocument]) -> None:
+        """Isolate a bad document without abandoning its neighbors."""
+        try:
+            self._replace_search_documents(docs)
+        except Exception as exc:  # noqa: BLE001
+            # Some SQLite errors roll back the entire outer transaction.
+            # Never retry outside it, which would commit partial progress.
+            if not self._conn.in_transaction:
+                raise
+            if len(docs) == 1:
+                logger.warning("search.index_failed guid=%r err=%s", docs[0].guid, exc)
+                return
+            for doc in docs:
+                self.backfill_search_batch([doc])
+
+    def _replace_search_documents(self, docs: list[SearchDocument]) -> None:
+        """Replace a batch of distinct episode keys, atomically with their watermarks."""
+        if not docs:
+            return
+        # Neither identity column is indexed by FTS5. Scan once per batch,
+        # matching exact pairs even when two feeds share a GUID.
+        predicate = "feed_url=? AND guid=?"
+        if len(docs) > 1:
+            pairs = ", ".join("(?, ?)" for _ in docs)
+            predicate = f"(feed_url, guid) IN (VALUES {pairs})"
+        keys = [key for doc in docs for key in (doc.feed_url, doc.guid)]
+        # A savepoint also works inside the backfill's outer transaction.
+        # Restore old documents before retrying a failed batch row by row.
+        self._conn.execute("SAVEPOINT search_batch")
+        try:
+            self._conn.execute(f"DELETE FROM episode_search WHERE {predicate}", keys)
+            self._conn.executemany(
                 "INSERT INTO episode_search (feed_url, guid, show, title, summary, transcript) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (feed_url, guid, show, title, summary_text, transcript_text),
+                docs,
             )
-            self._conn.execute(
+            self._conn.executemany(
                 "UPDATE episodes SET search_indexed_at=? WHERE feed_url=? AND guid=?",
-                (_now(), feed_url, guid),
+                ((_now(), doc.feed_url, doc.guid) for doc in docs),
             )
-
-        if self._conn.in_transaction:
-            _write()
-        else:
-            with self.tx():
-                _write()
+            self._conn.execute("RELEASE search_batch")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK TO search_batch")
+                self._conn.execute("RELEASE search_batch")
+            raise
 
     def unindexed_searchable_episodes(self) -> list[tuple[EpisodeRow, str]]:
         """Episodes with a summary or transcript not yet present in episode_search."""
