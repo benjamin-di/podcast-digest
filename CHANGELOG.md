@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.14.3] - 2026-12-26
+
+### Fixed
+
+- Summarize episodes skipped against the shared delivery log once per feed at INFO. Set `LOG_LEVEL=DEBUG` for individual `episode.identity_duplicate` events.
+- Omit successful `GET /health` probes from the MCP access log at INFO. DEBUG still records them.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.14.2.
+
 ## [1.14.2] - 2026-12-26
 
 ### Fixed

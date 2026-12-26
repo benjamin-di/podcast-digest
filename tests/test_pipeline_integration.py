@@ -986,7 +986,7 @@ async def test_audio_url_uses_captured_episode_metadata(
 
 
 async def test_oneoff_dedups_against_show_title_already_emitted(
-    settings, db, mock_llm, mock_transcribe, mock_http, tmp_path,
+    settings, db, mock_llm, mock_transcribe, mock_http, tmp_path, caplog,
 ):
     """A one-shot of an episode already emitted (e.g. via its podcast feed, or a
     backfilled mailbox entry) is suppressed on the (show, title) key — because
@@ -1015,14 +1015,19 @@ async def test_oneoff_dedups_against_show_title_already_emitted(
     )
     mailer = FakeMailer()
 
-    stats = await run_tick(settings=settings, feeds_file=feeds,
-                           db=db, mailer=mailer, dry_run=False)
+    with caplog.at_level("INFO", logger="podcast_digest.pipeline"):
+        stats = await run_tick(settings=settings, feeds_file=feeds,
+                               db=db, mailer=mailer, dry_run=False)
 
     # Suppressed at discovery: no send, no local record.
     assert stats["emailed"] == 0
     assert mailer.sent == []
     guid = f"audio:{hashlib.sha1(audio.encode()).hexdigest()[:16]}"
     assert db.get_episode(audio, guid) is None
+    assert [r.extras for r in caplog.records if r.message == "feed.identity_duplicates"] == [
+        {"feed": title, "count": 1, "newest_guid": guid},
+    ]
+    assert "episode.identity_duplicate" not in caplog.messages
 
 
 async def test_youtube_channel_takes_newest_video(
@@ -1100,6 +1105,39 @@ async def test_youtube_channel_takes_newest_video(
 # ---------------------------------------------------------------------------
 
 
+async def test_emitted_log_summarizes_duplicates_once_per_feed(
+    settings, db, feeds_file, mock_http, tmp_path, caplog,
+):
+    import httpx
+
+    feeds_file.feeds[0].min_minutes = 0
+    newest = "episode-" + "x" * 200
+    guids = [newest, "ep-2-guid", "ep-1-guid"]
+    rss = RSS_BYTES.replace(NEWEST_GUID.encode(), newest.encode())
+    mock_http.get(FEED_URL).mock(return_value=httpx.Response(200, content=rss))
+    log_path = tmp_path / "emitted.tsv"
+    log_path.write_text("".join(
+        f"{FEED_URL}\t{guid}\t2026-06-28T00:00:00+00:00\n" for guid in guids
+    ), encoding="utf-8")
+    settings.PODCAST_DIGEST_EMITTED_LOG = str(log_path)
+    mailer = FakeMailer()
+
+    with caplog.at_level("DEBUG", logger="podcast_digest.pipeline"):
+        stats = await run_tick(
+            settings=settings, feeds_file=feeds_file, db=db, mailer=mailer, dry_run=False,
+        )
+
+    assert stats["new_episodes"] == stats["emailed"] == 0
+    assert not mailer.sent
+    assert all(db.get_episode(FEED_URL, guid) is None for guid in guids)
+    summaries = [r for r in caplog.records if r.message == "feed.identity_duplicates"]
+    assert [(r.levelname, r.extras) for r in summaries] == [
+        ("INFO", {"feed": feeds_file.feeds[0].name, "count": 3, "newest_guid": newest[:128]}),
+    ]
+    details = [r for r in caplog.records if r.message == "episode.identity_duplicate"]
+    assert [(r.levelname, r.extras["guid"]) for r in details] == [("DEBUG", g) for g in guids]
+
+
 async def test_emitted_log_skips_episode_already_sent_by_other_node(
     settings, db, feeds_file, mock_llm, mock_transcribe, mock_http, tmp_path,
 ):
@@ -1158,7 +1196,7 @@ async def test_emitted_log_skips_strong_guid_from_differently_named_feed(
 
 
 async def test_emitted_log_records_guid_after_send(
-    settings, db, feeds_file, mock_llm, mock_transcribe, mock_http, tmp_path,
+    settings, db, feeds_file, mock_llm, mock_transcribe, mock_http, tmp_path, caplog,
 ):
     """A real send appends the episode to the (enabled-but-empty) emitted log,
     so another instance would then skip it — the write half of the contract."""
@@ -1166,10 +1204,12 @@ async def test_emitted_log_records_guid_after_send(
     settings.PODCAST_DIGEST_EMITTED_LOG = str(log_path)
     mailer = FakeMailer()
 
-    stats = await run_tick(
-        settings=settings, feeds_file=feeds_file, db=db, mailer=mailer, dry_run=False,
-    )
+    with caplog.at_level("INFO", logger="podcast_digest.pipeline"):
+        stats = await run_tick(
+            settings=settings, feeds_file=feeds_file, db=db, mailer=mailer, dry_run=False,
+        )
 
+    assert "feed.identity_duplicates" not in caplog.messages
     assert stats["emailed"] == 1
     assert len(mailer.sent) == 1
     assert log_path.exists()

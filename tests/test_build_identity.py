@@ -592,28 +592,61 @@ def test_startup_reasons_remain_actionable_without_values_or_paths(tmp_path):
     assert "private-missing-media" not in transcriber.stderr and "private-model" not in transcriber.stderr
 
 
-def test_mcp_http_access_and_startup_keep_their_streams(tmp_path):
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_mcp_http_access_and_startup_keep_their_streams(tmp_path, level):
     program = """import logging
 import uvicorn
 from podcast_digest_mcp import server
 def run(app, **kwargs):
-    logging.getLogger('uvicorn.access').info('%s - "%s %s HTTP/%s" %d',
-        '127.0.0.1:12345', 'GET', '/health', '1.1', 200)
+    access = logging.getLogger('uvicorn.access')
+    for method, path, status in [
+        ('GET', '/mcp', 200), ('GET', '/health', 503), ('GET', '/health', 204),
+        ('HEAD', '/health', 200), ('GET', '/health/', 200), ('GET', '/health?full=1', 200),
+        ('GET', '/health', 200),
+    ]:
+        access.info('%s - "%s %s HTTP/%s" %d', '127.0.0.1:12345', method, path, '1.1', status)
     logging.getLogger('uvicorn.error').error('synthetic startup error')
 uvicorn.run = run
 server.main()
 """
     result = subprocess.run(
         [sys.executable, "-c", program], capture_output=True, text=True, timeout=30, check=True,
-        env={**os.environ, "PODCAST_MCP_BEARER_TOKEN": "synthetic-test-token", "LOG_LEVEL": "INFO",
+        env={**os.environ, "PODCAST_MCP_BEARER_TOKEN": "synthetic-test-token", "LOG_LEVEL": level,
              "PODCAST_DIGEST_CONFIG": str(tmp_path / "feeds.toml")},
     )
-    access, = [json.loads(line) for line in result.stdout.splitlines()]
-    assert access["logger"] == "uvicorn.access" and access["lvl"] == "INFO"
-    assert '\"GET /health HTTP/1.1\" 200 OK' in access["msg"]
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    expected = [
+        '"GET /mcp HTTP/1.1" 200 OK', '"GET /health HTTP/1.1" 503 Service Unavailable',
+        '"GET /health HTTP/1.1" 204 No Content', '"HEAD /health HTTP/1.1" 200 OK',
+        '"GET /health/ HTTP/1.1" 200 OK', '"GET /health?full=1 HTTP/1.1" 200 OK',
+    ]
+    if level == "DEBUG":
+        expected.append('"GET /health HTTP/1.1" 200 OK')
+    for record, suffix in zip(records, expected, strict=True):
+        assert record["logger"] == "uvicorn.access" and record["lvl"] == "INFO"
+        assert record["msg"].endswith(suffix)
+    access = records[0]
     assert access["service"] == "podcast-digest-mcp" and access["version"] == PODCAST_VERSION
     errors = [json.loads(line) for line in result.stderr.splitlines()]
     assert all(item["logger"] != "uvicorn.access" for item in errors)
     startup = next(item for item in errors if item["logger"] == "uvicorn.error")
     assert startup["msg"] == "synthetic startup error" and startup["lvl"] == "ERROR"
     assert startup["service"] == access["service"] and startup["instance"] == access["instance"]
+
+
+def test_mcp_access_filter_keeps_unexpected_records():
+    from podcast_digest_mcp.server import _keep_access_log
+
+    fmt = '%s - "%s %s HTTP/%s" %d'
+    args = ("127.0.0.1:12345", "GET", "/health", "1.1", 200)
+    for level, message, values in [
+        (logging.WARNING, fmt, args),
+        (logging.INFO, "GET /health HTTP/1.1 200", ()),
+        (logging.INFO, "%s %s %s %s %s", args),
+        (logging.INFO, fmt, args[:-1]),
+        (logging.INFO, fmt, (*args, "extra")),
+        (logging.INFO, fmt, (*args[:-1], "200")),
+        (logging.INFO, fmt, ({"status": 200},)),
+    ]:
+        record = logging.LogRecord("uvicorn.access", level, "", 0, message, values, None)
+        assert _keep_access_log(record)

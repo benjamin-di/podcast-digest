@@ -469,6 +469,23 @@ def build_app(
     return mcp, app
 
 
+def _keep_access_log(record: logging.LogRecord) -> bool:
+    """Suppress only Uvicorn's structured successful health probe at INFO."""
+    args = record.args
+    return not (
+        record.levelno == logging.INFO
+        and record.msg == '%s - "%s %s HTTP/%s" %d'
+        and isinstance(args, tuple)
+        and len(args) == 5
+        and isinstance(args[0], str)
+        and args[1] == "GET"
+        and args[2] == "/health"
+        and isinstance(args[3], str)
+        and isinstance(args[4], int)
+        and args[4] == 200
+    )
+
+
 def main() -> None:
     import uvicorn
     from uvicorn.logging import AccessFormatter
@@ -494,6 +511,11 @@ def main() -> None:
             access.propagate = False
             if access.level == logging.NOTSET:
                 access.setLevel(log_level.upper())
+        # Uvicorn emits access records at INFO even when debugging.
+        if log_level.upper() == "DEBUG" or access.isEnabledFor(logging.DEBUG):
+            access.removeFilter(_keep_access_log)
+        else:
+            access.addFilter(_keep_access_log)
         stamp_handlers(mcp=True)
         uvicorn.run(
             app,

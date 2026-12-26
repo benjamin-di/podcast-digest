@@ -51,7 +51,7 @@ from .feeds import (
 )
 from .identity import BUILD, BuildIdentity
 from .llm import SummarizerUnavailable, build_completer
-from .log import err_fields, event
+from .log import err_fields, event, oneline
 from .mail import MailAttachment, Mailer, _html_to_text
 from .net import build_async_client
 from .sanitize import safe_listen_url, sanitize_summary_html
@@ -380,6 +380,8 @@ async def _process_feed(
     # replacement instance skip everything already sent and pick up only the
     # episodes that dropped meanwhile — no duplicates.
     new_episodes: list[EpisodeMeta] = []
+    duplicate_count = 0
+    newest_duplicate_guid = ""
     for episode in episodes:
         if db.has_episode(rss_url, episode.guid):
             if episode.audio_url:
@@ -393,9 +395,13 @@ async def _process_feed(
         if emitted.contains(
             rss_url, episode.guid, feed.display_show, episode.title,
         ):
+            # Shared history can match an entire back catalogue on every poll.
+            if not duplicate_count:
+                newest_duplicate_guid = oneline(episode.guid, limit=128)
+            duplicate_count += 1
             event(
                 logger,
-                logging.INFO,
+                logging.DEBUG,
                 "episode.identity_duplicate",
                 feed=feed.name,
                 guid=episode.guid,
@@ -411,6 +417,12 @@ async def _process_feed(
         ):
             continue
         new_episodes.append(episode)
+
+    if duplicate_count:
+        event(
+            logger, logging.INFO, "feed.identity_duplicates",
+            feed=feed.name, count=duplicate_count, newest_guid=newest_duplicate_guid,
+        )
 
     # Record every unseen episode, but only *process* the genuinely new ones; the
     # back catalogue is pre-marked 'emailed' (seen, never sent). On first sight
