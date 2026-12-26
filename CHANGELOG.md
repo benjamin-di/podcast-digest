@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.14.2] - 2026-12-26
+
+### Fixed
+
+- Fix the first-run instructions for Docker and native installs. Start with one feed, check its configuration before processing, and read a fictional digest before choosing a model.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.14.1.
+
 ## [1.14.1] - 2026-12-22
 
 ### Fixed

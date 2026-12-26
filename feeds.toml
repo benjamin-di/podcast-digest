@@ -1,12 +1,12 @@
-# EXAMPLE subscriptions — copy to config/feeds.toml (see README "Quickstart")
-# and replace the example feeds below with your own: their names, addresses and
+# More subscription examples. For a first run, start with feeds.example.toml.
+# Replace the example feeds below with your own: their names, addresses and
 # IDs are placeholders. Validate with `podcast-digest check-config path/to/feeds.toml`.
 #
 # Each feed needs exactly one source:
 #   - `rss_url`       pinned podcast RSS URL (preferred)
 #   - `search`        podcast name, resolved via the iTunes Search API
 #   - `youtube`       a YouTube channel (channel URL, @handle, UC… id, or
-#                     videos.xml URL) — newest video per tick, like a podcast
+#                     videos.xml URL) — newest video on the first poll
 #   - `youtube_video` a single YouTube watch URL — transcribed/summarized once
 #   - `audio_url`     a single direct audio URL — transcribed/summarized once
 # `min_minutes` skips short teasers/promos/soundbites below that length. The
@@ -64,7 +64,7 @@ name = "示例播客"
 rss_url = "https://feeds.example.com/example-mandarin-show.xml"
 language = "zh"
 
-# A YouTube channel — newest upload per tick, like a podcast.
+# A YouTube channel — newest upload on the first poll, like a podcast.
 [[feeds]]
 name = "Lecture Hall"
 youtube = "UCexampleChannelId000000"  # @lecturehall

@@ -390,7 +390,8 @@ def test_publishers_pass_product_versions_to_each_build_and_smoke():
             continue
         checked_workflows += 1
         workflow = yaml.safe_load(path.read_text())
-        steps = workflow["jobs"]["build-and-push"]["steps"]
+        build_jobs = [workflow["jobs"]["build-transcriber-and-engine"], workflow["jobs"]["build-mcp"]]
+        steps = [step for job in build_jobs for step in job["steps"]]
         builds = [step["with"] for step in steps if step.get("uses", "").startswith("docker/build-push-action")]
         assert len(builds) == 3
         for build in builds:
@@ -407,6 +408,7 @@ def test_publishers_pass_product_versions_to_each_build_and_smoke():
         smokes = [step["run"] for step in steps if "scripts/smoke-image.sh" in step.get("run", "")]
         assert len(smokes) == 3
         assert all('"${{ steps.source.outputs.transcriber_version }}"' in command for command in smokes)
+        assert set(workflow["jobs"]["promote"]["needs"]) == {"check", "build-transcriber-and-engine", "build-mcp"}
     assert checked_workflows >= 1
 
     native_release = ROOT / ".github/jenkins/ci-release.sh"

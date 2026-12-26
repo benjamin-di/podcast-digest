@@ -8,7 +8,7 @@ cd "$repo_dir"
 dependencies() { uv sync --all-extras --frozen; }
 lint() { uv run ruff check src tests packages/local-transcriber/src packages/local-transcriber/tests; }
 types() { uv run mypy src packages/local-transcriber/src; }
-tests() { uv run pytest --tb=short --durations=30; }
+tests() { uv run pytest -n auto --dist worksteal --tb=short --durations=30; }
 config() { uv run podcast-digest check-config feeds.toml; }
 
 if (( $# > 1 )); then

@@ -1,0 +1,6 @@
+# Replace the address, show name and podcast RSS URL before starting.
+recipient = "you@example.com"
+
+[[feeds]]
+name = "The Last Platform"
+rss_url = "https://feeds.example.com/the-last-platform.xml"

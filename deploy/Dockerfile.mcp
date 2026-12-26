@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # ============================================================================
 # podcast-digest-mcp
 #
@@ -16,15 +17,18 @@ FROM python:3.12.14-slim-trixie@sha256:f77ac9e44ae96ef2c90b8053ea08c31f8be030f82
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl \
-    && rm -rf /var/lib/apt/lists/*
+        curl
 
 WORKDIR /app
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip install --upgrade pip==26.2.0
 
 # Copy package metadata first so the dep install layer caches separately from
 # source changes.
@@ -36,11 +40,11 @@ COPY scripts/embed-build-identity.py ./scripts/embed-build-identity.py
 ARG VERSION
 ARG TRANSCRIBER_VERSION
 ARG VCS_REF
-RUN python scripts/embed-build-identity.py podcast-digest "$VERSION" "$VCS_REF" \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python scripts/embed-build-identity.py podcast-digest "$VERSION" "$VCS_REF" \
  && python scripts/embed-build-identity.py local-transcriber "$TRANSCRIBER_VERSION" "$VCS_REF" \
- && python -m pip install --no-cache-dir --upgrade pip==26.2.0 \
- && pip install --no-cache-dir ./packages/local-transcriber \
- && pip install --no-cache-dir ".[mcp]"
+ && pip install ./packages/local-transcriber \
+ && pip install ".[mcp]"
 
 RUN useradd -u 1001 -m -s /usr/sbin/nologin mcp && \
     mkdir -p /app/config && \

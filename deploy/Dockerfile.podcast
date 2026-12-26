@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # The release workflow supplies the immutable digest produced by the
 # transcriber build in the same run. Local builds point it at a transcriber
 # image built from deploy/Dockerfile (--target transcriber-runtime) or any
@@ -12,8 +13,9 @@ COPY src /app/src
 COPY scripts/embed-build-identity.py /app/scripts/embed-build-identity.py
 ARG VERSION
 ARG VCS_REF
-RUN python scripts/embed-build-identity.py podcast-digest "$VERSION" "$VCS_REF" \
- && /opt/venv/bin/pip install '.[parakeet]'
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python scripts/embed-build-identity.py podcast-digest "$VERSION" "$VCS_REF" \
+ && env -u PIP_NO_CACHE_DIR PIP_CACHE_DIR=/root/.cache/pip /opt/venv/bin/pip install '.[parakeet]'
 
 COPY feeds.toml /app/feeds.toml
 COPY --chmod=0755 deploy/podcast-entrypoint.sh deploy/prepare-onnx-model.sh /usr/local/bin/

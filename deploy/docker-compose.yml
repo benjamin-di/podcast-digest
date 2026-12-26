@@ -2,12 +2,12 @@
 #
 #   mkdir -p config && cp feeds.toml config/feeds.toml   # then edit it
 #   cp example.env .env                                  # then fill it in
-#   # Export VERSION, TRANSCRIBER_VERSION and VCS_REF as shown in README.md.
+#   # Export VERSION, TRANSCRIBER_VERSION and VCS_REF as shown in docs/installation.md.
 #   docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
 #   docker compose --env-file .env -f deploy/docker-compose.yml --profile mcp up -d --build
 #
 # Run from the repository root. Paths are relative to this file; --env-file
-# makes the root .env available for the ${…} below. See README.md for every
+# makes the root .env available for the ${…} below. See docs/configuration.md for every
 # setting.
 
 services:

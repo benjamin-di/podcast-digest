@@ -1,0 +1,19 @@
+# One engine for a fresh installation. Keep the same project directory on upgrades.
+services:
+  digest:
+    image: ghcr.io/benjamin-di/podcast-digest-engine:${DIGEST_VERSION:?Set DIGEST_VERSION in .env to the release number without v}
+    platform: linux/amd64
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PODCAST_DIGEST_CONFIG: /config/feeds.toml
+    volumes:
+      - ./config:/config:ro
+      - digest-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  digest-data:
