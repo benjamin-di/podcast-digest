@@ -1,26 +1,41 @@
 # Podcast Digest
 
-**Which episodes are worth your time?** Follow podcasts and YouTube channels
-and get one email per new episode. Skim the main argument, see what the
-speakers predict, and find the few minutes you might want to hear for yourself.
+**Know what to skip. Know what to hear.** Follow podcasts and YouTube channels
+and get one email per new episode. Skim the argument, jump to a recommended
+passage and search past transcripts on your own machine.
 
-[Read a sample digest](docs/sample-digest.md) · [Quickstart](#quickstart) ·
-[Install without Docker](docs/installation.md#running-without-docker) ·
-[Configuration](docs/configuration.md)
+[Explore the example](docs/sample-digest.md) · [Try one episode](#try-one-episode) ·
+[Set up automatic email](#quickstart) · [Configuration](docs/configuration.md)
 
-> **The Last Platform · Why the express train made everyone late**<br>
-> *48 minutes · Fictional example*
->
-> **TL;DR** — An express train saved riders eight minutes on board but
-> made most of them miss the ferry home.
->
-> **Worth listening in full?** 6/10. The numbers tell most of the story.
-> The walk to the ferry is worth hearing.
->
-> **Best passage · 00:18:10–00:24:50** — The boat sounds its horn while
-> the host and the timetable designer are still waiting for the lift.
+[![Fictional episode of The Last Platform, rated 7/10. Listen from 02:00 to 05:00 for the station walk.](docs/listening-guide.svg)](docs/sample-digest.md)
 
-[Read the full example with takeaways and timestamps →](docs/sample-digest.md)
+The train got eight minutes faster. Why did commuters get home twelve minutes
+later? [Read the digest](docs/sample-digest.md), [check the transcript](docs/the-last-platform.txt)
+or [find the guest’s forecast](docs/sample-digest.md#find-the-forecast) without installing anything.
+
+## Try one episode
+
+With [uv](https://docs.astral.sh/uv/), Git and a summarization model, you can
+read a private HTML preview before setting up Docker, Whisper or email.
+This example uses an already running local Ollama server with `llama3.1:8b`
+installed. [Other models and hosted APIs](docs/installation.md#preview-a-transcript)
+can receive your transcript and charge for usage.
+
+```bash
+git clone https://github.com/benjamin-di/podcast-digest.git
+cd podcast-digest
+PODCAST_DIGEST_OPENAI_BASE_URL=http://localhost:11434/v1 \
+  uv run --python 3.12 --frozen podcast-digest preview --model llama3.1:8b \
+  --transcript docs/the-last-platform.txt
+```
+
+Open `preview.html` in your browser. Try your own `.txt`, `.vtt` or `.srt` file,
+or replace `--transcript docs/the-last-platform.txt` with `--rss "YOUR_FEED_URL"`
+for the latest episode. Use `--output another.html` to keep both previews.
+
+Preview skips audio downloads and leaves your subscriptions, archive and
+inbox untouched. If the publisher doesn't provide a usable transcript,
+the [full setup](#quickstart) can transcribe the audio locally.
 
 ## How it works
 
@@ -36,7 +51,9 @@ speakers predict, and find the few minutes you might want to hear for yourself.
 3. **Read the email or listen to a passage.** The built-in prompts ask your
    model to rate what you'd gain by hearing the full episode. YouTube
    timestamps link to the video. For podcasts, use the times in your player.
-   Ratings are subjective and generated timestamps can be wrong.
+   For a best passage, the built-in prompts require a 2–20 minute range
+   with both times in the transcript. Check the original if timing matters.
+   The rating is subjective.
 
 ## Quickstart
 
@@ -58,6 +75,7 @@ awk -F'"' '/^version = / {print "DIGEST_VERSION=" $2; exit}' pyproject.toml >> .
 chmod 600 .env config/feeds.toml
 ```
 
+If you already cloned the repository, start with `mkdir`.
 The `awk` command pins the prebuilt engine to the version in this checkout.
 Edit `config/feeds.toml`. Replace the example recipient, show name and
 `rss_url` with your address, a label and a public podcast RSS URL.

@@ -31,6 +31,7 @@ This guide covers how `podcast-digest` selects episodes, its CLI commands, on-di
 ## CLI
 
 ```
+podcast-digest preview (--rss URL | --transcript FILE) [--model MODEL] [--output FILE]
 podcast-digest serve                            # long-running scheduler (the container default)
 podcast-digest run [--feed NAME] [--dry-run]    # one tick, then exit
 podcast-digest check-config [PATH]              # validate feeds.toml, no side effects
@@ -40,6 +41,9 @@ podcast-digest delivery reconcile OPERATION_ID --graph-message-id MESSAGE_ID
 podcast-digest --version
 podcast-digest-mcp                              # the MCP server
 ```
+
+Use [preview](installation.md#preview-a-transcript) to read one digest without
+creating pending deliveries or changing the archive.
 
 `run --dry-run` is a real pipeline run that discovers episodes, downloads audio,
 transcribes and summarizes, and saves that pending work in SQLite and under

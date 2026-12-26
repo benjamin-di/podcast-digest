@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.15.0] - 2026-12-26
+
+### Added
+
+- Preview a local text, WebVTT or SRT transcript or the newest RSS episode with a usable publisher transcript. The native `preview` command writes a private HTML file without setting up mail, downloading audio or changing subscriptions and delivery history. Choose a model explicitly. Hosted models receive transcript content and may charge for usage.
+- Compare a fictional episode transcript with its digest and look up a forecast in the sample archive.
+
+### Fixed
+
+- Drop unsupported best-passage ranges from new built-in summaries. Keep the listening score when the model gives invalid times or the transcript has no matching markers.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.14.3. Existing summaries and delivery state are unchanged. The preview command requires 1.15.0 or later.
+
 ## [1.14.3] - 2026-12-26
 
 ### Fixed

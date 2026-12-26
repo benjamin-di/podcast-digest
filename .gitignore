@@ -24,3 +24,6 @@ config/
 
 # Generated only from validated packaging inputs.
 **/build_identity.json
+
+# Private local digest previews
+/*.html

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="272" viewBox="0 0 720 272" role="img" aria-labelledby="title desc">
+  <title id="title">The Last Platform · Why the express train made everyone late</title>
+  <desc id="desc">Fictional episode. Rated 7 out of 10. Listen from 2 to 5 minutes for the station walk. At 4 minutes 30 seconds, Jo Vale restarts the stopwatch.</desc>
+  <rect width="720" height="272" rx="16" fill="#102739"/>
+  <g font-family="system-ui, sans-serif" fill="#f6fafc">
+    <g font-size="14" font-weight="650" letter-spacing="1.4">
+      <text x="30" y="36" fill="#85e6cc">THE LAST PLATFORM</text>
+      <text x="690" y="36" text-anchor="end" fill="#b4c7d8">FICTIONAL EPISODE</text>
+    </g>
+    <text x="30" y="77" font-size="27" font-weight="700" letter-spacing="-.6">Why the express train made everyone late</text>
+    <text x="30" y="119" font-size="18" fill="#b4c7d8">Worth listening in full? <tspan font-weight="700" fill="#ffffff">7/10</tspan></text>
+    <text x="690" y="119" text-anchor="end" font-size="18" fill="#85e6cc">Best passage <tspan font-weight="700">02:00 – 05:00</tspan></text>
+    <path d="M30 148H690" stroke="#415d70" stroke-width="7" stroke-linecap="round"/>
+    <path d="M206 148H470" stroke="#85e6cc" stroke-width="7"/>
+    <g fill="#102739" stroke="#85e6cc" stroke-width="4">
+      <circle cx="206" cy="148" r="7"/>
+      <circle cx="470" cy="148" r="7"/>
+    </g>
+    <path d="M426 156V171" stroke="#ffbf76" stroke-width="2"/>
+    <circle cx="426" cy="148" r="6" fill="#ffbf76" stroke="#102739" stroke-width="2"/>
+    <text x="30" y="202" font-size="22" font-family="Georgia, serif">“I've been stopping that clock in the wrong place twice now.”</text>
+    <text x="30" y="241" font-size="16" fill="#ffbf76" font-weight="650">04:30</text>
+    <text x="89" y="241" font-size="16" fill="#cddce7">Jo Vale restarts the stopwatch after the ferry leaves.</text>
+  </g>
+</svg>

@@ -4,6 +4,48 @@ Use the [Docker quickstart](../README.md#quickstart) for a fresh x86-64
 installation. It runs the engine only. Use the [native instructions](#running-without-docker)
 on Apple Silicon or to run a model CLI on the same machine.
 
+## Preview a transcript
+
+From the cloned repository, run the [local example](../README.md#try-one-episode)
+or choose a hosted model. Preview reads exported model settings from your
+shell. It ignores the scheduler's `.env` and feed file.
+
+**Privacy and cost.** Your model receives the transcript and episode context.
+A hosted service may charge for this, including retries. Use a local server
+to keep summarization on your machine. RSS mode also contacts the feed and
+transcript providers. Only use public feed URLs, since command arguments
+can appear in shell history.
+
+For a hosted model, export the matching key (`ANTHROPIC_API_KEY` for
+`claude-*` models or `OPENAI_API_KEY` for OpenAI) through your usual secret
+manager. Leave `PODCAST_DIGEST_OPENAI_BASE_URL` unset. Replace the model name
+below with one your account can use.
+
+```bash
+uv run --python 3.12 --frozen podcast-digest preview --model YOUR_MODEL \
+  --transcript docs/the-last-platform.txt --output sample.html
+```
+
+For a local OpenAI-compatible server, export `PODCAST_DIGEST_OPENAI_BASE_URL`
+with the server's API root, including `/v1`, and use an installed model.
+You can export `PODCAST_DIGEST_MODEL` instead of passing `--model`.
+This setting takes precedence over hosted APIs. Use a trusted endpoint
+that works without a key. Preview never forwards your cloud key to it.
+Unset the SDK variables `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` for hosted
+calls. Choose a context window large enough for the episode and reply.
+
+- **Local file** — Use UTF-8 plain text, WebVTT or SRT up to 10 MiB. For plain text,
+  include markers such as `[00:02:00]` at the start of turns if available.
+  A transcript without timing can still produce a summary.
+- **Feed** — Use `--rss "YOUR_FEED_URL"` instead of `--transcript FILE`.
+  Preview tries the newest episode with an audio enclosure. If its transcript
+  is missing or unusable, preview stops before calling the model. Supply a
+  file or [install the engine](../README.md#quickstart) for audio transcription.
+- **Result** — Open the HTML file locally. Use a new filename on a filesystem that
+  supports hard links. Keep previews private, especially if you share the checkout.
+  Previews are separate from the searchable archive. Subscribing later can
+  summarize the same episode again.
+
 ## First-run help
 
 | What you see | What to check |

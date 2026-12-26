@@ -30,6 +30,7 @@ from .emitted import EmittedLog
 from .llm import build_completer
 from .mail import GraphMailer, Mailer, build_mailer
 from .pipeline import _acquire_tick_lock, finalize_deliveries, run_tick
+from .preview import PreviewError, run_preview
 from .scheduler import run_forever
 
 logger = logging.getLogger("podcast_digest")
@@ -178,6 +179,22 @@ async def _cmd_check_config(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _cmd_preview(args: argparse.Namespace) -> int:
+    """Summarize one episode or local transcript into a standalone HTML preview."""
+    try:
+        written = await run_preview(
+            rss_url=args.rss,
+            transcript_path=args.transcript,
+            output_path=args.output,
+            model=args.model,
+        )
+    except PreviewError as exc:
+        print(f"podcast-digest preview: {exc}", file=sys.stderr)
+        return 1
+    print(f"preview ok: {written}")
+    return 0
+
+
 async def _cmd_delivery(args: argparse.Namespace) -> int:
     settings = Settings()  # type: ignore[call-arg]
     logmod.configure(settings.LOG_LEVEL)
@@ -252,6 +269,37 @@ def main(argv: list[str] | None = None) -> int:
         help=f"feeds file (default: {default_config})",
     )
     p_check.set_defaults(func=_cmd_check_config)
+
+    p_preview = sub.add_parser(
+        "preview",
+        help="summarize one RSS episode or local transcript into a standalone HTML file",
+    )
+    preview_source = p_preview.add_mutually_exclusive_group(required=True)
+    preview_source.add_argument(
+        "--rss",
+        metavar="URL",
+        help="public RSS feed URL (uses the newest episode's publisher transcript)",
+    )
+    preview_source.add_argument(
+        "--transcript",
+        type=Path,
+        metavar="FILE",
+        help="local .vtt, .srt, or .txt transcript file",
+    )
+    p_preview.add_argument(
+        "--output",
+        type=Path,
+        default=Path("preview.html"),
+        metavar="PATH",
+        help="HTML output path (default: preview.html)",
+    )
+    p_preview.add_argument(
+        "--model",
+        default=None,
+        metavar="MODEL",
+        help="model ID (defaults to exported PODCAST_DIGEST_MODEL)",
+    )
+    p_preview.set_defaults(func=_cmd_preview)
 
     p_delivery = sub.add_parser("delivery", help="inspect and reconcile saved digest operations")
     delivery_sub = p_delivery.add_subparsers(dest="action", required=True)

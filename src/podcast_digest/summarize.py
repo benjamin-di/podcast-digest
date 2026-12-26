@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from html import unescape
 from pathlib import Path
 from typing import Literal
 
@@ -77,7 +78,7 @@ Score the audio, not the topic, against the whole range of business and technolo
 - 5-6: a solid conversation with one passage worth hearing.
 - 7-8: first-hand experience, unusual candour or a real argument between informed people, for much of the runtime.
 - 9-10: exceptional; one you would recommend to a friend a year from now.
-Always name the single best passage (2-20 minutes, start and end copied from transcript timestamps), whatever the score.
+Name the single best passage (2-20 minutes, start and end copied verbatim from transcript `[hh:mm:ss]` timestamps), whatever the score — omit the `Best passage:` line if the transcript lacks timestamps or does not support a 2-20 minute range with exact transcript timestamps; never estimate or invent timestamps.
 
 <h2>Jargon</h2>
 <ul>
@@ -198,7 +199,10 @@ def summarize(
         logger, logging.INFO, "summarize.done",
         guid=guid, chars=len(html), elapsed_s=round(time.perf_counter() - started, 1),
     )
-    return _drop_invented_highlights(_normalize_summary_html(html), inp, guid=guid)
+    result = _normalize_summary_html(html)
+    if not prompt_file:
+        result = _drop_invalid_best_passage(result, inp, guid=guid)
+    return _drop_invented_highlights(result, inp, guid=guid)
 
 
 _STAMP_RE = re.compile(r"\[(\d{1,2}):(\d{2}):(\d{2})\]")
@@ -257,6 +261,165 @@ def _drop_invented_highlights(html: str, inp: SummarizationInput, *, guid: str |
     for entry in reversed(wrong):
         html = html[:entry.start()] + html[entry.end():]
     return _HIGHLIGHTS_SECTION_RE.sub("", html)
+
+
+# A supporting marker must actually be visible in the model's input. The
+# looser stamp_checker used by highlights and insights accepts nearby times.
+_CLOCK = r"[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]"
+_RANGE = re.compile(
+    rf"^(?:from\s+)?([\[(]?)({_CLOCK})([\])]?)"
+    r"(?:\s*(?:[–—−~]|--|-|->|→)\s*|\s+(?:to|through|thru|until)\s+)"
+    rf"([\[(]?)({_CLOCK})([\])]?)"
+    r"(?=$|[\s—–\-.,:;])",
+    re.IGNORECASE,
+)
+_RANGE_START = re.compile(r"^(?:from\s+)?[\[(]?\d+:\d", re.IGNORECASE)
+_PASSAGE_LABEL = re.compile(r"\bbest\s+passage\b\s*((?:[:—–]|-(?=\s))?)\s*", re.IGNORECASE)
+_BLOCK = re.compile(r"(</?(?:p|div|li|ul|ol|h[1-6])\b[^>]*>)", re.IGNORECASE)
+_INLINE = re.compile(r"<[^>]+>|&(?:#x[0-9a-f]+|#\d+|[a-z]\w*);?|[^<&]+|[<&]", re.I)
+
+
+def _visible_text(fragment: str) -> tuple[str, list[int]]:
+    """Project inline HTML onto visible text and map each boundary back to HTML.
+
+    Keep closing tags with the preceding text so that removing a label never
+    strips emphasis from the score. Treat line breaks as whitespace.
+    """
+    text: list[str] = []
+    offsets = [0]
+    for token in _INLINE.finditer(fragment):
+        raw = token[0]
+        if raw.startswith("</"):
+            offsets[-1] = token.end()
+        elif re.match(r"<br\b", raw, re.I):
+            text.append("\n")
+            offsets.append(token.end())
+        elif not raw.startswith("<") or raw == "<":
+            value = unescape(raw)
+            text.append(value)
+            if value == raw:
+                offsets.extend(range(token.start() + 1, token.end() + 1))
+            else:
+                offsets.extend([token.end()] * len(value))
+    return "".join(text), offsets
+
+
+def _close_emphasis(prefix: str) -> str:
+    """Close formatting that spanned both the score and the removed label."""
+    opened: list[str] = []
+    for tag in re.finditer(r"<(/?)(strong|em|b|i|a|span|code)\b[^>]*>", prefix, re.I):
+        if not tag[1]:
+            opened.append(tag[2])
+        elif opened and opened[-1].lower() == tag[2].lower():
+            opened.pop()
+    return prefix + "".join(f"</{name}>" for name in reversed(opened))
+
+
+def _passage(parts: list[str], i: int) -> tuple[str, str, int] | None:
+    """Return the original HTML prefix, visible times and last affected block."""
+    block = parts[i]
+    plain, offsets = _visible_text(block)
+    # The prompt asks for one recommendation after the score. A quotation
+    # or a clock in ordinary prose is not a label, even if it looks timed.
+    for label in reversed(list(_PASSAGE_LABEL.finditer(plain))):
+        before = plain[:label.start()]
+        prefix = before.rstrip()
+        tail = prefix.rstrip("\"'”’)]}")
+        if prefix and not (
+            "\n" in before[len(prefix):]
+            or tail.endswith((".", "?", "!", ";", "—", "–", "|"))
+            or (prefix.endswith("-") and len(prefix) < len(before))
+            or re.search(r"\b(?:10|[0-9])\s*/\s*10:?$", tail)
+        ):
+            continue
+        times = plain[label.end():]
+        if times or prefix:
+            if label[1] or _RANGE_START.match(times):
+                keep = prefix.rstrip(";—–|-").rstrip()
+                end = offsets[len(keep)]
+                # A separator inside the score's emphasis belongs to it.
+                # Keep through its closing tag, including nested formatting.
+                for close in re.finditer(r"</[^>]+>", block[end:offsets[label.start()]]):
+                    end = offsets[len(keep)] + close.end()
+                return _close_emphasis(block[:end]), times, i
+            continue
+
+        # A heading can stand alone over a paragraph or list item. Only
+        # consume the following block when it actually begins with a time.
+        j = i + 2
+        while j < len(parts) and not parts[j].strip():
+            j += 2
+        if j < len(parts) and re.match(r"<(?:p|div|li)\b", parts[j - 1], re.I):
+            following = _visible_text(parts[j])[0].strip()
+            if _RANGE_START.match(following):
+                return "", following, j
+        if label[1]:
+            return "", "", i
+    return None
+
+
+def _clock_seconds(clock: str) -> int:
+    hours, minutes, seconds = map(int, clock.split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _valid_passage(text: str, shown: set[int], duration: int | None) -> bool:
+    match = _RANGE.match(text)
+    if not match:
+        return False
+    left, first, close, right, last, end = match.groups()
+    # Accept bare times, individually bracketed times or one bracketed range.
+    pairs = {"", "[]", "()"}
+    separate = left + close in pairs and right + end in pairs
+    outer = not close and not right and left + end in pairs
+    if not (separate or outer):
+        return False
+    start, stop = _clock_seconds(first), _clock_seconds(last)
+    return (
+        start in shown and stop in shown
+        and 120 <= stop - start <= 1200
+        and (duration is None or stop <= duration)
+    )
+
+
+def _drop_invalid_best_passage(
+    html: str, inp: SummarizationInput, *, guid: str | None,
+) -> str:
+    """Check the labeled passage wherever the model placed it. Leave other
+    blocks byte-for-byte intact, including the score and any following glossary.
+    """
+    shown = {
+        _clock_seconds(clock)
+        for clock in re.findall(rf"\[({_CLOCK})\]", transcript_with_stamps(inp))
+    }
+    # Even positions hold text with inline markup, odd ones are block tags.
+    parts = _BLOCK.split(html)
+    dropped = 0
+    for i in range(0, len(parts), 2):
+        match = _passage(parts, i)
+        if match is None:
+            continue
+        prefix, times, last = match
+        if _valid_passage(times, shown, inp.duration_seconds):
+            continue
+        dropped += 1
+        parts[i] = prefix
+        if not prefix and i and not parts[i - 1].startswith("</"):
+            parts[i - 1] = ""
+        # Keep a surrounding list open when it has other items.
+        if last != i:
+            parts[last - 1] = parts[last] = ""
+            if last + 1 < len(parts) and parts[last + 1].startswith("</"):
+                parts[last + 1] = ""
+        if not prefix and i + 1 < len(parts) and parts[i + 1].startswith("</"):
+            parts[i + 1] = ""
+        if not prefix and i >= 2 and not parts[i - 2].strip():
+            parts[i - 2] = ""
+
+    if not dropped:
+        return html
+    event(logger, logging.WARNING, "summarize.best_passage_dropped", guid=guid, dropped=dropped)
+    return re.sub(r"<(ul|ol)\b[^>]*>\s*</\1>", "", "".join(parts), flags=re.IGNORECASE)
 
 
 _H2_TAG_RE = re.compile(r"<h2(?:\s[^>]*)?>", re.IGNORECASE)
