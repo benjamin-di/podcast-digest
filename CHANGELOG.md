@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.15.4] - 2026-12-30
+
+### Security
+
+- Upgrade `anyio` (4.17.0), `cryptography` (51.0.1), `dnspython` (2.9.2), `joserfc` (1.8.0), and `pyjwt` (2.15.1) in `uv.lock` to remediate critical and high advisories.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.15.3.
+
+## [1.15.3] - 2026-12-28
+
+### Fixed
+
+- Upgrade `pip` to `26.3.1` in `deploy/Dockerfile.mcp` so its vendored `certifi` (`2026.10.23`) resolves past CVE-2026-144304.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.15.2.
+
+## [1.15.2] - 2026-12-28
+
+### Fixed
+
+- Require `certifi>=2026.10.18` so container image builds resolve past CVE-2026-144304.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with 1.15.1.
+
 ## [1.15.1] - 2026-12-26
 
 ### Fixed

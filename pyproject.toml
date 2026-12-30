@@ -1,6 +1,6 @@
 [project]
 name = "podcast-digest"
-version = "1.15.1"
+version = "1.15.4"
 description = "Follow podcasts and YouTube, transcribe locally with whisper.cpp, email an LLM-written summary of every new episode."
 readme = "README.md"
 license = "MIT"
@@ -16,6 +16,7 @@ classifiers = [
 ]
 dependencies = [
     "anthropic>=0.40",
+    "certifi>=2026.10.18",
     "openai>=1.50",
     "feedparser>=6.0.11",
     "httpx>=0.27",

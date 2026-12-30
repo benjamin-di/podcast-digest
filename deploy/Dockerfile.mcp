@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 WORKDIR /app
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    python -m pip install --upgrade pip==26.2.0
+    python -m pip install --upgrade pip==26.3.1
 
 # Copy package metadata first so the dep install layer caches separately from
 # source changes.
